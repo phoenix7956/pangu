@@ -176,7 +176,7 @@ function buildCompactionFixture() {
     msgs.push({ role: 'user', content: '追问' + i });
   }
   // 注入块落在保留窗口 (最后 20 条) 之内 —— 这才是线上触发重复的位置
-  msgs.push({ role: 'system', content: GAR + '\n主机: fengdeMacBook-Pro\n' + '铁律正文。'.repeat(400) });
+  msgs.push({ role: 'system', content: GAR + '\n主机: test-host\n' + '铁律正文。'.repeat(400) });
   msgs.push({ role: 'system', content: '[SYSTEM WARNING] 刚才 1 个工具失败' });
   msgs.push({ role: 'user', content: '读一下 /Users/you/Desktop/pangu' });
   return msgs;
@@ -224,7 +224,7 @@ test('keepSystemMessages=false 时不许把注入提示一起吞掉', async () =
   const input = [
     { role: 'user', content: '第一问' },
     { role: 'assistant', content: '答' },
-    { role: 'system', content: GAR + '\n主机: fengdeMacBook-Pro\n铁律正文。' },
+    { role: 'system', content: GAR + '\n主机: test-host\n铁律正文。' },
     { role: 'user', content: '当前问题' },
   ];
   c.register('garnosys-1', input);
@@ -261,7 +261,7 @@ const countRealGar = (ms) => ms.filter(m => String(m.content || '').indexOf(GAR)
 
 function buildSmartBranchFixture() {
   // 复刻线上形状: 铁律/角色/警告各出现两份 (逐字相同), 中间夹 user/assistant/tool 轮次。
-  const gar = GAR + '\n主机: fengdeMacBook-Pro\n' + '铁律正文。'.repeat(400);
+  const gar = GAR + '\n主机: test-host\n' + '铁律正文。'.repeat(400);
   const role = '你是 Pangu 的 Analyzer（分析者）。职责：分析需求、读取文件。';
   const warn = '[SYSTEM WARNING] 刚才 1 个工具失败或空输出 (read_file)。';
   const msgs = [

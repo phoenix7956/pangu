@@ -27,7 +27,41 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-12-03 (CI 全红第 2 条): 这条守卫要拿**真 crash log** 当夹具 ——
+//   「用真日志当回归夹具」是这条用例的全部意义 (注释里那张五种 ReferenceError
+//   的清单就是这么捞出来的)。
+//   但真日志住在 ~/.pangu/logs/pangu-crash.log —— **本机运行态, 按设计不入库**
+//   ⇒ 干净机器 (CI / 别人的 clone) 上这个文件压根不存在 ⇒ detectCrashPattern
+//   返回空 ⇒ 「真实 crash log 里应有 ReferenceError」直接挂。
+//   本机有它的时候又是恒真通过 ⇒ 守卫在没夹具的机器上就是个空枪。
+//
+// 修法 (跟 soul-tier-planner 用的是同一套 idiom, 不另起炉灶):
+//   临时 HOME + 造一份**内容等价**的真日志 (必须含多条 distinct ReferenceError,
+//   否则「distinct > 1」这条断言在干净机器上必然挂) ⇒ 守卫在哪儿都能真打。
+//   注意 CRASH_LOG_PATH 在模块加载时就定死了 (const), 所以 HOME 必须在
+//   require 这模块**之前**换掉。
+// ─────────────────────────────────────────────────────────────────────────────
+const _tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pangu-crash-home-'));
+fs.mkdirSync(path.join(_tmpHome, '.pangu', 'logs'), { recursive: true });
+fs.writeFileSync(
+  path.join(_tmpHome, '.pangu', 'logs', 'pangu-crash.log'),
+  [
+    "[2026-10-12T16:12:29.011Z] [uncaughtException] ReferenceError: Cannot access 'path' before initialization\n    at Object.<anonymous> (/x/a.js:1:1)",
+    "[2026-10-12T16:12:50.436Z] [uncaughtException] ReferenceError: model is not defined\n    at ClientRequest.<anonymous> (/x/llm_caller.js:1211:111)",
+    "[2026-10-12T16:13:00.000Z] [uncaughtException] ReferenceError: Users is not defined\n    at Object.<anonymous> (/x/global_agent_rules.js:135:9)",
+  ].join('\n'),
+  'utf8');
+const _origHome = process.env.HOME;
+process.env.HOME = _tmpHome;
+
 const g = require('../pangu-single/safe-guard/global');
+
+test.after(() => {
+  if (_origHome === undefined) delete process.env.HOME;
+  else process.env.HOME = _origHome;
+  try { fs.rmSync(_tmpHome, { recursive: true, force: true }); } catch (_) {}
+});
 
 function writeLog(lines) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pangu-crash-'));

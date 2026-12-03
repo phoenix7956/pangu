@@ -383,7 +383,7 @@ const GLOBAL_AGENT_RULES = renderGlobalAgentRules('main');
 
 function getGlobalRules(scope) {
   // 2026-08-03 环境识别块 (老板拍: "到其他电脑上怎么办? 要解决识别的问题")
-  // 根因: LLM 视野里只有 hostname(fengdeMacBook-Pro) 没有真用户名, 拼 /Users/<名字>/ 必幻觉
+  // 根因: LLM 视野里只有 hostname(某台机器) 没有真用户名, 拼 /Users/<名字>/ 必幻觉
   // 运行时从真实机器读, 换机器自动跟随, 零硬编码 — 第一轮就知道真 home, 不用等幻觉发生
   const os = require('os');
   const path = require('path');

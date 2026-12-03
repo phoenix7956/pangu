@@ -21,7 +21,34 @@ const path = require('node:path');
 // 这条守卫的全部设计重心就在这里。
 // ===========================================================================
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-12-03 (CI 全红第 3 条): 「latestLogPath 指向当天最新那份」要的是
+//   **LM Studio 当天的服务端日志** —— 而日志住在 ~/.lmstudio/server-logs/<年月>/,
+//   是本机运行态, 按设计不入库 ⇒ 干净机器上 latestLogPath() 只能返回 null
+//   ⇒ 「必须能找到日志, 实际: null」直接挂; 而本机有日志时又是恒真通过。
+//
+// 修法 (跟 soul-tier-planner / crash-aggregator 同一套 idiom):
+//   临时 HOME + 按模块同样的规则造一份**当天**的日志目录 ⇒ 守卫在哪儿都能真打。
+//   注意 LOG_DIR 在模块加载时就定死了 (const), 所以 HOME 必须在 require
+//   这模块**之前**换掉; 年月目录名也得跟模块里算的一致。
+// ─────────────────────────────────────────────────────────────────────────────
+const _tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pangu-lmstudio-home-'));
+const _now = new Date();
+const _ym = `${_now.getFullYear()}-${String(_now.getMonth() + 1).padStart(2, '0')}`;
+fs.mkdirSync(path.join(_tmpHome, '.lmstudio', 'server-logs', _ym), { recursive: true });
+fs.writeFileSync(
+  path.join(_tmpHome, '.lmstudio', 'server-logs', _ym, 'guard-fixture.log'),
+  'used_mib=1.0 cap_mib=2.0\n', 'utf8');
+const _origHome = process.env.HOME;
+process.env.HOME = _tmpHome;
+
 const G = require('../modules/lmstudio_cache_guard');
+
+test.after(() => {
+  if (_origHome === undefined) delete process.env.HOME;
+  else process.env.HOME = _origHome;
+  try { fs.rmSync(_tmpHome, { recursive: true, force: true }); } catch (_) {}
+});
 
 const FULL = { used_mib: 41678.2, cap_mib: 41680.0, ratio: 41678.2 / 41680.0 };
 const HEALTHY = { used_mib: 13948.2, cap_mib: 41680.0, ratio: 13948.2 / 41680.0 };

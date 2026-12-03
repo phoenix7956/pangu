@@ -49,6 +49,10 @@ function _childLedgerPrefix(parent) {
 function _blank(sessionId) {
   return {
     session_id: sessionId,
+    // 建账时刻 (ms epoch)。本轮开始时间的**唯一跨平台真源** ——
+    // macOS 有 statx 的 birthtime, Linux/ext4 根本没有 crtime,
+    // 靠文件系统元数据推断会在两个系统上得出两个答案 (见 _runStartedAt)。
+    created_at: _nowMs(),
     goal: '',
     facts: { files_read: [], files_written: [], dirs_seen: [], paths_missing: [], cmds_failed: [], charts_cast: [], files_written_total: 0 },
     lessons: [],
@@ -69,6 +73,8 @@ function saveLedger(sessionId, data) {
   try {
     ensureDir();
     data.updated_at = new Date().toISOString();
+    // 老账本 (本字段是后加的) 补一个建账时刻, 免得 _runStartedAt 只能靠 stat 猜
+    if (!data.created_at) data.created_at = _nowMs();
     // 2026-10-25 (第 92 批): 账本必须自己写着 session_id ——
     //   落盘文件名是**清洗后**的, 真撞名时靠文件里这个字段认领归属。
     //   以前靠调用方自己塞, 漏一个就认不出归属 ⇒ 撞名时可能覆盖别人的账。
@@ -466,25 +472,73 @@ function renderLedgerForSession(sessionId) {
 // 路径 expand ~ → 真实 homedir; 相对/仓库内路径 → 锚仓库根; 只有本机真实存在的文件才算数.
 // 不存在的路径进 paths_missing (幻觉名单), 不进 files_read / 写盘对账.
 const _REPO_ROOT_TL = path.join(__dirname, '..', '..', '..', '..'); // modules → core → apps → 仓库根
+
+// 「这台机器核查得到」的路径根 —— 只有落在这些根下面, 才谈得上做存在性核查。
+//
+// 2026-12-03 (CI 全红第 5 条): 原来这里是写死的 /Users|/private|/tmp|/var|/opt
+// —— 一股 macOS 味。Linux 上仓库根挂在 /home/ 底下, **一个都匹配不上**
+// ⇒ 幻觉检查被整体跳过 ⇒ 相对路径的声称 ("已落盘 X.md") 被当成
+// 「核查不到的真路径」⇒ 只能靠账本说话 ⇒ 账上没这条就被判成编造 → 误拦。
+// 实测 (CI, ubuntu): task-ledger「21:36 实案」挂在
+//   「账上有的声称不得误拦」—— 账里明明记了《取名禁忌》.md, 却因为
+//   幻觉检查被跳过而当成「查不到」→ 直接判幻觉。
+//
+// 判据应该是「这台机器能不能核查它」, 所以根必须**运行时算**, 不能写死。
+// 老的那几个前缀也留着 (它们各自都有本机用途), 留着不改变 macOS 上的任何行为。
+const _VERIFIABLE_ROOTS = [
+  '/Users', '/private', '/tmp', '/var', '/opt',
+  os.homedir(), os.tmpdir(), _REPO_ROOT_TL,
+].filter(Boolean).map(p => path.resolve(p));
+
+// 建账时刻 —— **亚毫秒精度**的 Unix 纪元毫秒。
+//
+// 为什么不用 Date.now(): 它只到整毫秒。账本建账时刻是「本轮开始」的下界,
+// 一旦它比某个文件的 mtime 还晚 (同一毫秒内写的文件正好踩在边界上),
+// 那��文件就会被误判成「本轮写的」⇒ 老文件兜底失效 ⇒ 幻觉保护被放松。
+// 实测: 换成整毫秒后 F7「读过的源文件不能被说成本轮新产出」立刻挂。
+// performance.timeOrigin + performance.now() 同样是 Unix 纪元毫秒, 但带小数,
+// 跟 fs.stat 的 mtimeMs 精度一致 ⇒ 比大小才有意义。
+const _nowMs = () => performance.timeOrigin + performance.now();
+
 function normalizeClaimPath(c) {
   let p = String(c);
   if (p.startsWith('~/')) p = path.join(os.homedir(), p.slice(2));
   else if (!path.isAbsolute(p)) p = path.join(_REPO_ROOT_TL, p); // 相对路径锚仓库根
   p = path.resolve(p);
-  if (!/^((\/Users|\/private|\/tmp|\/var|\/opt)(\/.*)?)$/.test(p)) return p;
+  // 核查不到 (别的机器/别的挂载点) 的路径: 不做存在性判断,
+  // 只能靠账本说话 —— 跟以前的语义一致, 只是这个判断现在跨平台了。
+  const verifiable = _VERIFIABLE_ROOTS.some(r => p === r || p.startsWith(r + path.sep));
+  if (!verifiable) return p;
   try { if (fs.existsSync(p)) return p; } catch (_) {}
   return null; // 本机不存在 = 幻觉路径
 }
 
 // 本轮开始的可靠下界 = 这个会话账本文件的创建时间 (它是一进循环就建的)。
 // 拿它当基准, 就能判断"这个文件是不是本轮改写的", 而不用猜账本记没记到。
+//
+// 2026-12-03 (CI 全红第 4 条): 原来拿 st.birthtimeMs, 没有就退 st.ctimeMs。
+//   ctime 是「最后一次元数据变更」—— 在 Linux 上 utimes 改 mtime 时会一起顶到
+//   当前时刻, 于是锚点变晚 ⇒ 上游兄弟写的产物被判成「本轮之前的旧文件」→ 误拦。
+//   (macOS 的 utimes 走 futimens, 连 birthtime 一起设, 所以本机复现不出来。)
+//   现在改成: 账本自己记的 created_at 是唯一真源; 拿不到 (手写的测试夹具、
+//   老账本) 才退到 stat, 且退到 **mtime** 而不是 ctime —— mtime 才是
+//   「文件内容最后一次被写的时间」, 且跨平台语义一致。
+function _ledgerCreatedAt(file) {
+  try {
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const c = Number(j && j.created_at);
+    return Number.isFinite(c) && c > 0 ? c : 0;
+  } catch (_) { return 0; }
+}
+
 function _runStartedAt(sessionId) {
   const sid = String(sessionId || '');
   let best = 0;
   const consider = (file) => {
     try {
       const st = fs.statSync(file);
-      const bt = (st.birthtimeMs && st.birthtimeMs > 0) ? st.birthtimeMs : st.ctimeMs;
+      let bt = _ledgerCreatedAt(file);
+      if (!bt) bt = (st.birthtimeMs && st.birthtimeMs > 0) ? st.birthtimeMs : st.mtimeMs;
       if (bt > 0) best = best ? Math.min(best, bt) : bt;
     } catch (_) {}
   };

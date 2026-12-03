@@ -89,6 +89,41 @@ function parseCounts(out) {
   };
 }
 
+// 失败详情 —— 把「到底哪条断言挂了、挂在哪一行」打出来。
+//
+// 2026-12-03: 原来这里只按 /^not ok/ 或 /Error|error:/ 过滤输出行。
+//   node:test 的 TAP 错误块是这样的:
+//     not ok 16 - 用例名
+//       ---
+//       error:
+//         code: ERR_ASSERTION
+//         stack: |-
+//           AssertionError [ERR_ASSERTION]: 真正的失败原因
+//             at TestContext.<anonymous> (.../task-ledger.test.js:196:10)
+//   失败原因和 at 行都是**缩进**的 ⇒ 全被过滤掉 ⇒ CI 日志里只剩
+//   「error: |-」和「name: 'AssertionError'」两行, 谁挂的、为什么挂, 一概看不见。
+//   这次 5 段失败里有 2 段就是这么查了半天 —— 日志本身得先能说话。
+function failureDetail(out, cap = 20) {
+  const lines = String(out || '').split('\n');
+  const picked = [];
+  let inCase = false;
+  let afterStack = false;
+  for (const l of lines) {
+    if (/^not ok/.test(l)) { picked.push(l); inCase = true; afterStack = false; continue; }
+    if (!inCase) continue;
+    if (/^\S/.test(l)) { inCase = false; afterStack = false; continue; } // 回到顶层 ⇒ 这个用例块结束
+    const t = l.trim();
+    if (!t || t === '---' || t === '...') continue;
+    if (/^stack:/.test(t)) { afterStack = true; continue; }
+    if (afterStack) { picked.push(t); afterStack = false; continue; }   // 失败原因那一行
+    if (/^at /.test(t)) { picked.push(t); continue; }                   // 挂在哪一行
+    if (/^(duration_ms|code|expected|actual|operator|name|failureType|error):/.test(t)) continue;
+    picked.push(t);
+    if (picked.length >= cap) break;
+  }
+  return picked;
+}
+
 function run(seg) {
   return new Promise((resolve) => {
     const child = spawn('sh', ['-c', seg], {
@@ -134,8 +169,7 @@ if (failures.length) {
   console.log(`\n── 失败 ${failures.length} 段 ──`);
   for (const f of failures) {
     console.log(`  ✗ ${f.seg.replace(/^node --test /, '').replace(/^node /, '')}  (exit=${f.code})`);
-    const tail = f.out.split('\n').filter((l) => /^not ok/.test(l) || /Error|error:/.test(l)).slice(0, 6);
-    for (const l of tail) console.log(`      ${l}`);
+    for (const l of failureDetail(f.out)) console.log(`      ${l}`);
   }
   console.log(`\n完整日志: ${LOG}`);
   console.log(`链跑了 ${SEGMENTS.length - failures.length + failures.length}/${SEGMENTS.length} 段(失败段也跑了), 用时 ${secs}s`);

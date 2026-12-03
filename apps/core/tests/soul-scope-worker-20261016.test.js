@@ -28,6 +28,35 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-12-03 (CI 全红第 1 条): 这条守卫断言「main 档必须带 # 主人长期记忆」,
+//   而那块是从 ~/.pangu/memory/MEMORY.md 读的 —— **主人记忆库, 按设计不入库**
+//   ⇒ 干净机器 (CI / 别人的 clone) 上这块压根不存在 ⇒ 断言必挂;
+//   本机有记忆库时又恒真通过 ⇒ 守卫成了只在作者机器上才响的空枪。
+//
+// 修法 (跟 soul-tier-planner 用的是同一套 idiom, 见该文件 §环境注入):
+//   临时 HOME + 写一份 MEMORY.md。守卫要打中的是「块该在 / 不该在」,
+//   块必须**稳定存在** —— 注入桩就是让它稳定存在。
+//   注意 llm_caller 是**每次 _buildSystemMessages 时**才读记忆, 所以这里
+//   只要在跑用例期间 HOME 指着临时目录就行, 不必抢在 require 之前。
+// ─────────────────────────────────────────────────────────────────────────────
+const _tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pangu-soulscope-home-'));
+fs.mkdirSync(path.join(_tmpHome, '.pangu', 'memory'), { recursive: true });
+fs.writeFileSync(
+  path.join(_tmpHome, '.pangu', 'memory', 'MEMORY.md'),
+  'SOULSCOPE_TEST_MEMORY_MARKER — 主人长期记忆注入桩\n', 'utf8');
+const _origHome = process.env.HOME;
+process.env.HOME = _tmpHome;
+
+test.after(() => {
+  if (_origHome === undefined) delete process.env.HOME;
+  else process.env.HOME = _origHome;
+  try { fs.rmSync(_tmpHome, { recursive: true, force: true }); } catch (_) {}
+});
 
 function init() {
   for (const k of Object.keys(require.cache)) {

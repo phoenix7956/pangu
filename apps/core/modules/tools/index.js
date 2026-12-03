@@ -3024,7 +3024,7 @@ const TOOLS = {
     const { detail = false } = params;
     const info = {
       hostname: os.hostname(),
-      // 2026-08-03: 补上真用户名+home — LLM 只见 hostname(fengdeMacBook-Pro) 不见 username(feng),
+      // 2026-08-03: 补上真用户名+home — LLM 只见 hostname(某台机器) 不见 username(某用户),
       // 拼 /Users/ 路径时拿主机名当用户名 → /Users/<hostname>/ 幻觉 (老板 8/3 下午实案)
       username: os.userInfo().username,
       home: os.homedir(),

@@ -522,7 +522,7 @@ function _stripCoursePaths(outDir) {
   //   前缀三种形态: /Users/you/Desktop/course-source · /Users/you/Desktop/course-source · 裸 Desktop/易经 (py 的 Path.home()/'Desktop/易经/...')。
   // 子路径字符类**不含** 单/双引号 (停在字符串边界), 免得把 py/js 的闭合引号吞掉改崩语法。
   // 2026-11-26: 旧 PATH_RE 的可选前缀 (?:~|/Users/you)? 对**带其他用户名**的
-  //   绝对路径, 只匹配到 Desktop/易经 就停下 ⇒ /Users/feng 残留 (卫生检查 ABS_PATH_RE 抓它)
+  //   绝对路径, 只匹配到 Desktop/易经 就停下 ⇒ /Users/<用户名> 残留 (卫生检查 ABS_PATH_RE 抓它)
   //   + 子路径裸 <course-source> 残留 (吞了绝对路径形态, answer-alignment 语义翻转)。
   //   拆两条: 带用户名绝对路径整段塌 (到行内空白/标点止); ~/ 与 py 裸 Desktop/ 形态保留旧式。
   // 子路径字符类含 `.` (为了不漏 `_v6.md` 这种带扩展名的文件尾), 但**排除引号** (防吞 js 字符串边界)。
