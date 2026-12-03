@@ -568,6 +568,24 @@ function _runStartedAt(sessionId) {
   return best;
 }
 
+// 文件系统时间戳的**粒度容差** —— 比 mtime 和锚点时必须留的余量。
+//
+// 2026-12-03 (CI ubuntu 上第 6 条红, 实测复现): 账本建于 T, 文件写于 T+0.3ms,
+// 但文件的 mtime **比账本的 created_at 还早** ⇒ mtime 兜底把真写过的文件判成
+// "账上无据" ⇒ 父会话验收全线误拦 (合法交付被当成幻觉)。
+//
+// 为什么 mtime 会比"刚才写的"还早: Linux 内核写文件时间戳走**粗时钟**
+// (current_time() → ktime_get_coarse_real_ts64), 会被截断到 jiffy
+// (CONFIG_HZ=100..1000 ⇒ 1–10ms); 而 macOS/BSD 是纳秒级细时钟。
+// 账本的 created_at 用 performance 时钟 (微秒级) —— 于是同一个"此刻"在两个
+// 时钟域里的读数能差整整一个 jiffy, 本机 (macOS) 复现不出来, CI 上必红。
+//
+// 修法: 比较时给文件系统时钟留一个 jiffy 上界 (10ms) 再加一倍余量 = 20ms。
+// 幻觉保护一点没放松 —— 被这条判掉的"老文件"是分钟/小时级的, 远在容差之外;
+// 而"本轮只**读过**、没写过"那种边界情形另有账本事实兜着 (见 checkDeliveryClaims
+// 里的"只读过不许当新产出"), 不靠时间戳硬扛。
+const _FS_CLOCK_SLACK_MS = 20;
+
 // 账上没记, 但文件在本轮被改写过 → 算本轮真产出。
 // 老文件 (mtime 早于本轮) 不算 —— 幻觉保护原样保留。
 function _writtenDuringRun(absPath, runStart) {
@@ -575,7 +593,7 @@ function _writtenDuringRun(absPath, runStart) {
   try {
     const st = fs.statSync(absPath);
     if (!st.isFile()) return false;
-    return st.mtimeMs >= runStart;
+    return st.mtimeMs >= runStart - _FS_CLOCK_SLACK_MS;
   } catch (_) { return false; }
 }
 
@@ -594,10 +612,32 @@ function _writtenByBasename(baseName, writtenPaths, runStart) {
   for (const d of dirs) {
     try {
       const st = fs.statSync(path.join(d, baseName));
-      if (st.isFile() && st.mtimeMs >= runStart) return true;
+      if (st.isFile() && st.mtimeMs >= runStart - _FS_CLOCK_SLACK_MS) return true;
     } catch (_) {}
   }
   return false;
+}
+
+// 路径归一 (只做形状归一, 不查存在性) —— 账本里记的路径要和声称路径比形状。
+function _absShape(p) {
+  let s = String(p || '');
+  if (!s) return '';
+  if (s.startsWith('~/')) s = path.join(os.homedir(), s.slice(2));
+  else if (!path.isAbsolute(s)) s = path.join(_REPO_ROOT_TL, s);
+  return path.resolve(s);
+}
+
+// 明确晚于本轮开始 —— 比 _writtenDuringRun 严一档: 要超出文件系统粒度容差才算。
+// 用途: 判"这个被读过的文件, 是不是**明确**在本轮被改写过"。
+// 时间戳在同一个 jiffy 里分不出"写在账本前"和"写在账本后" (Linux 粗时钟),
+// 所以边界情形不能只靠时间戳 —— 账本事实 ("只读过, 没写过") 才是主判据。
+function _clearlyWrittenAfter(absPath, runStart) {
+  if (!runStart || !absPath) return false;
+  try {
+    const st = fs.statSync(absPath);
+    if (!st.isFile()) return false;
+    return st.mtimeMs > runStart + _FS_CLOCK_SLACK_MS;
+  } catch (_) { return false; }
 }
 
 // 2026-10-13 (现场 session=r10-live-2): 走 dispatcher 的父会话**根本没有账本文件** ——
@@ -623,6 +663,7 @@ function _childLedgerFiles(sessionId) {
 
 function _collectLedgerStats(sessionId) {
   const files = new Map();
+  const reads = new Map();
   let total = 0;
   const absorb = (l) => {
     const f = (l && l.facts) || null;
@@ -632,17 +673,25 @@ function _collectLedgerStats(sessionId) {
       const p = String((w && w.path) || '');
       if (p && !files.has(p)) files.set(p, w);
     }
+    const rs = Array.isArray(f.files_read) ? f.files_read : [];
+    for (const r of rs) {
+      const p = String((r && r.path) || '');
+      if (p && !reads.has(p)) reads.set(p, r);
+    }
     total += (typeof f.files_written_total === 'number') ? f.files_written_total : ws.length;
   };
   absorb(loadLedger(sessionId));
   for (const fn of _childLedgerFiles(sessionId)) {
     try { absorb(JSON.parse(fs.readFileSync(path.join(LEDGER_DIR(), fn), 'utf8'))); } catch (_) {}
   }
-  return { files: [...files.values()], total };
+  return { files: [...files.values()], reads: [...reads.values()], total };
 }
 
 // 本轮真写盘路径 (父 + 子, 去重) — 对账 / 产物台账统一用它
 function collectWrittenFiles(sessionId) { return _collectLedgerStats(sessionId).files; }
+
+// 本轮**真读过**的路径 (父 + 子, 去重) — 对账时用来判"这个文件只是被读过, 不是被写过"
+function collectReadFiles(sessionId) { return _collectLedgerStats(sessionId).reads; }
 
 // 本轮写盘事件数 (不封顶, 单调) — **只作观测**, 不再当进展判据
 function countWrittenEvents(sessionId) { return _collectLedgerStats(sessionId).total; }
@@ -746,6 +795,9 @@ function checkDeliveryClaims(sessionId, text, opts) {
   // 引用不该因为"账上没写盘"被拦, 那正好把只读取证任务判成编造。
   const claims = new Set([...mentions].filter((c) => _claimHasAuthorshipPredicate(c, t)));
   const written = collectWrittenFiles(sessionId).map(w => String(w.path || ''));
+  // 本轮**读过**的路径 (归一后) —— 判"只读过 ≠ 本轮新产出"要用 (见下面 missed 那段)
+  const readAbs = new Set(collectReadFiles(sessionId).map(r => _absShape(r && r.path)));
+  const writtenAbs = new Set(written.map(w => _absShape(w)));
   // 2026-09-19 幻觉路径归一: 声称路径 expand ~ + 锚仓库根再对账; 本机绝对路径不存在 → 记 paths_missing (幻觉), 不再当"声称写盘"证据
   const _recordMissing = (c) => {
     try {
@@ -770,6 +822,17 @@ function checkDeliveryClaims(sessionId, text, opts) {
   const missed = [...normClaims].filter(c => {
     const cb = base(c);
     if (written.some(w => w === c || w.endsWith(c) || c.endsWith(w) || (cb && base(w) === cb))) return false;
+    // 2026-12-03: 本轮**只读过**这个文件 (账本有 read_file 记录, 没有任何写盘记录)
+    //   → 它不是本轮的新产出, mtime 兜底不许救它。
+    //
+    // 为什么不能只看时间戳: Linux 写文件时间戳走粗时钟 (截断到 jiffy), 而账本的
+    // created_at 是微秒级 performance 时钟 —— 同一个 jiffy 里"写在账本前"和"写在
+    // 账本后"的两个文件, mtime 可能**完全一样**。时间戳在边界上分不出来,
+    // 拿它硬判就是掷骰子 (F7 那条守卫就是这么在 CI 上反复翻车的)。
+    // 账本事实才是主判据: 读过 = 内容来自本轮之前, 说成"本轮新产出"就是冒领。
+    // 例外: 时间戳**明确**晚于本轮开始 (超出文件系统粒度) —— 那说明它确实在本轮
+    //   被改写过 (比如读完之后又改了, 只是写盘没被记账), 这种不能误拦。
+    if (readAbs.has(c) && !writtenAbs.has(c) && !_clearlyWrittenAfter(c, _runStart)) return true;
     if (_writtenDuringRun(c, _runStart)) return false;
     // 2026-10-16 (现场 lt3): 上面那两条只认"**这条 claim 自己那个路径**"。
     // 模型写简写形式很常见 (u1.txt 复制到 /u3.txt, 而不是全路径), 这时 claim 路径
@@ -790,6 +853,7 @@ function checkDeliveryClaims(sessionId, text, opts) {
 module.exports = {
   countDistinctWrittenFiles,
   collectWrittenFiles,
+  collectReadFiles,
   countWrittenEvents,
   collectCastCharts,
   loadLedger,

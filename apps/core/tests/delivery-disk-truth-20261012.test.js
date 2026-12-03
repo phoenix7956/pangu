@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { checkDeliveryClaims, _runStartedAt, _writtenDuringRun } = require('../modules/task_ledger');
+const { checkDeliveryClaims, _runStartedAt, _writtenDuringRun, recordToolResult } = require('../modules/task_ledger');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 实案 longtask-02-20261012 第 5 步: 汇总报告真写了 6693 字节, 内容也对
@@ -63,6 +63,55 @@ test('老文件冒充本轮产出 → 照样拦 (幻觉保护不能被放松)', 
   const r = checkDeliveryClaims(sid, '本轮已写入 ' + f, { toolsThisRun: 1 });
   assert.ok(r, '老文件声称本轮新写必须仍被拦');
   assert.ok(r.missed.some((m) => m.endsWith('old_file.md')), `漏报: ${JSON.stringify(r.missed)}`);
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2026-12-03 (CI ubuntu 上实测红了半个月才逮到): 同一个"此刻", 在两个时钟域里
+// 读数能差一个 jiffy。
+//   · 账本的 created_at 用 performance 时钟 (微秒级)
+//   · 文件的 mtime 由内核给 —— Linux 走**粗时钟** (current_time()), 截断到
+//     jiffy (CONFIG_HZ=100..1000 ⇒ 1–10ms); macOS/BSD 是纳秒级细时钟
+// 于是: 账本建于 T, 文件写于 T+0.3ms, 文件的 mtime 却被截断成 floor(T+0.3ms, 4ms)
+// —— **比账本还早** ⇒ 严格比较把本轮真写过的文件判成 "账上无据" ⇒ 父会话验收
+// 全线误拦 (delivered 的东西被当幻觉)。
+// 修法是给文件系统时钟留粒度容差 (task_ledger._FS_CLOCK_SLACK_MS)。
+// 这条用例把"文件 mtime 比账本还早一个 jiffy"钉住 —— 本机 (macOS) 复现不出来,
+// 必须显式把 mtime 拨回去, 否则这条又会在 CI 上红着。
+// ─────────────────────────────────────────────────────────────────────────────
+test('文件系统时间戳粒度 (Linux 粗时钟) 不得把本轮真写的文件判成老文件', () => {
+  const sid = newSession();
+  const start = _runStartedAt(sid);
+  assert.ok(start > 0, '应能取到本轮开始时间');
+
+  const f = path.join(TMP, 'coarse_clock.md');
+  fs.writeFileSync(f, '# 报告\n本轮真写的');
+  // 模拟粗时钟截断: mtime 比账本建账时刻还早 8ms (一个 4ms jiffy 的两格)
+  const back = new Date(start - 8);
+  fs.utimesSync(f, back, back);
+
+  assert.equal(_writtenDuringRun(f, start), true,
+    'mtime 只比账本早一个 jiffy (文件系统粒度) 的文件仍是本轮产出, 不得判成老文件');
+  const r = checkDeliveryClaims(sid, '已写入 ' + f, { toolsThisRun: 1 });
+  assert.equal(r, null, `本轮真写出来的文件不该被拦: ${JSON.stringify(r)}`);
+});
+
+// 「只读过 ⇒ 不是本轮新产出」这条牙有个例外: 读过之后又**明确**改写过 (比如写盘
+// 走了账本没覆盖的路径)。那种情况下它确实是本轮产出, 不能因为"账上写着读过"
+// 就误拦 —— 否则会把合法的"读进来改一改再交付"判成幻觉。
+test('本轮读过、但之后又明确改写过的文件 → 仍算本轮产出 (别误拦)', () => {
+  const sid = newSession();
+  const start = _runStartedAt(sid);
+
+  const f = path.join(TMP, 'read_then_edited.md');
+  fs.writeFileSync(f, 'v1');
+  recordToolResult(sid, 'read_file', { path: f }, { ok: true, data: { content: 'v1' } });
+  // 后来又改了 —— 但写盘没记账 (账本漏记的那种), 时间戳明确晚于本轮开始
+  fs.writeFileSync(f, 'v2');
+  const later = new Date(start + 60 * 1000);
+  fs.utimesSync(f, later, later);
+
+  const r = checkDeliveryClaims(sid, '已写入 ' + f, { toolsThisRun: 2 });
+  assert.equal(r, null, `读过又改写过的文件不该被拦: ${JSON.stringify(r)}`);
 });
 
 test('根本不存在的路径 → 记成幻觉路径 (本模块既有语义: 移出对账而不是当缺失拦截)', () => {
