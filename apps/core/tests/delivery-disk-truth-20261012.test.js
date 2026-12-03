@@ -143,7 +143,16 @@ test('调度轮锚点取最早兄弟账本: 上游兄弟写的产物对下游不
 
   const downstream = parent + '#sub-2-analyzer';
   const anchor = _runStartedAt(downstream);
-  assert.ok(anchor <= t0 + 1000, `锚点应取最早那份账本, 实际 ${new Date(anchor).toLocaleTimeString()}`);
+  // 诊断信息一起带上: 锚点算错的时候, 得能一眼看出是「没找到兄弟账本」(0)
+  // 还是「找到了但时间取错了」—— 这两种错法修法完全不同。
+  const stat = fs.readdirSync(LEDGER_DIR)
+    .filter(f => f.startsWith(parent))
+    .map(f => {
+      const s = fs.statSync(path.join(LEDGER_DIR, f));
+      return `${f}{birth=${s.birthtimeMs},mtime=${s.mtimeMs},ctime=${s.ctimeMs}}`;
+    }).join(' ');
+  assert.ok(anchor <= t0 + 1000,
+    `锚点应取最早那份账本, 实际 ${new Date(anchor).toLocaleTimeString()} (anchor=${anchor} t0=${t0}) :: ${stat}`);
 
   // 上游 executor 在 t0+10s 写的产物
   const f = path.join(TMP, 'upstream_artifact.txt');

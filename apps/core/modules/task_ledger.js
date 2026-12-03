@@ -538,7 +538,15 @@ function _runStartedAt(sessionId) {
     try {
       const st = fs.statSync(file);
       let bt = _ledgerCreatedAt(file);
-      if (!bt) bt = (st.birthtimeMs && st.birthtimeMs > 0) ? st.birthtimeMs : st.mtimeMs;
+      if (!bt) {
+        // 没有 statx btime 的文件系统 (Linux ext4/overlayfs) 上, libuv 会把
+        // birthtime 填成 **ctime** —— 那不是「创建时刻」, 是「最后一次元数据变更
+        // 时刻」, 往往比 mtime 还晚 (utimes 改过 mtime 的文件就是这样)。
+        // 真的创建时刻永远 ≤ mtime (文件不可能在还没创建时就被改过) ——
+        // 违反这个不变式, 就当它是假的, 改用 mtime。
+        const b = st.birthtimeMs;
+        bt = (b > 0 && b <= st.mtimeMs) ? b : st.mtimeMs;
+      }
       if (bt > 0) best = best ? Math.min(best, bt) : bt;
     } catch (_) {}
   };

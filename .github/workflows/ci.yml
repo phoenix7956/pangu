@@ -49,6 +49,29 @@ jobs:
         working-directory: apps/core
         run: npm run test:chain
 
+      # 冒烟: 光测试绿不算数 —— 「clone 下来能起」才是开源仓最要紧的那条。
+      # 守卫链只测函数, 接线断了它照样绿; 起服务这一步才测的是**装完能跑**。
+      # 用 if: always() ⇒ 守卫链挂了也照样冒烟, 一次 CI 给全两个信号。
+      - name: smoke (服务能起来, /api/version 有应答)
+        if: always()
+        working-directory: apps/core
+        run: |
+          node pangu-single.js > /tmp/pangu-smoke.log 2>&1 &
+          PID=$!
+          for i in $(seq 1 30); do
+            if curl -sf --max-time 3 http://127.0.0.1:18901/api/version; then
+              echo ""
+              kill $PID 2>/dev/null || true
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::服务 30 秒内没起来"
+          tail -40 /tmp/pangu-smoke.log
+          kill $PID 2>/dev/null || true
+          exit 1
+
       - name: hygiene (tracked-file scan)
+        if: always()
         working-directory: apps/core
         run: node --test tests/open-source-hygiene-20261026.test.js

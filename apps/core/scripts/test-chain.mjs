@@ -117,7 +117,14 @@ function failureDetail(out, cap = 20) {
     if (/^stack:/.test(t)) { afterStack = true; continue; }
     if (afterStack) { picked.push(t); afterStack = false; continue; }   // 失败原因那一行
     if (/^at /.test(t)) { picked.push(t); continue; }                   // 挂在哪一行
-    if (/^(duration_ms|code|expected|actual|operator|name|failureType|error):/.test(t)) continue;
+    const em = /^error:\s*(.*)$/.exec(t);
+    if (em) {
+      // error: '真正的失败原因' (单行) 要显示出来; error: |- (多行块) 的内容在下面, 跳过
+      const v = em[1].trim();
+      if (v && v !== '|-') picked.push(v.replace(/^'(.*)'$/, '$1'));
+      continue;
+    }
+    if (/^(duration_ms|code|expected|actual|operator|name|failureType):/.test(t)) continue;
     picked.push(t);
     if (picked.length >= cap) break;
   }

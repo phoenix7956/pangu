@@ -122,15 +122,24 @@ test('账本漏记时 mtime 兜底仍要救父会话 (钉住 _runStartedAt 的�
   // 生产形态: 走 dispatcher 的父会话没有账本文件, 只有子账本。某个子 agent 走了
   // 账本没覆盖的写盘路径, 文件确实在本轮写出来了 —— 此时唯一能救它的是 mtime 兜底,
   // 而 _runStartedAt 原来只写"子 → 父+兄弟"方向, 父 sid 取到 0, 兜底在父会话上完全失效。
+  //
+  // 2026-12-03: 子 agent 这边原来用 list_directory 造子账本 —— 但 list_directory
+  //   不记账 (recordToolResult 的 touched 门只认 read_file / 写盘类 / exec_command),
+  //   **子账本压根没落盘** ⇒ 干净环境 (CI) 上锚点取到 0 ⇒ 这条用例恒红;
+  //   而在作者机器上它是靠**上一轮跑剩的残留账本文件**蒙对的 (⇒ 这条用例一直
+  //   在"借状态"地绿)。改成 read_file: 真的落一份子账本, 跟生产形态一致
+  //   (子 agent 干了活 ⇒ 有账本), 也不再依赖任何残留。
   const P2 = 'r11-parent-noledger';
-  ledger.recordToolResult(P2 + '#sub-0-executor', 'list_directory',
+  ledger.recordToolResult(P2 + '#sub-0-executor', 'read_file',
     { path: '/tmp/pangu_v11' }, { ok: true, data: { path: '/tmp/pangu_v11', entries: [] } });
   assert.strictEqual(ledger.loadLedger(P2), null, '前提: 该父会话自己没有账本 (生产形态)');
+  assert.ok(ledger.loadLedger(P2 + '#sub-0-executor'), '前提: 子账本在 (父会话靠它锚定)');
 
   fs.writeFileSync('/tmp/pangu_v11/unledgered.md', '账本没记到, 但真的写了');
   const r = ledger.checkDeliveryClaims(P2, '已落盘 /tmp/pangu_v11/unledgered.md');
   assert.strictEqual(r, null,
-    '账本漏记但本轮真写过的文件, 应由 mtime 兜底放行, 实际=' + JSON.stringify(r));
+    '账本漏记但本轮真写过的文件, 应由 mtime 兜底放行, 实际=' + JSON.stringify(r)
+    + ' anchor=' + ledger._runStartedAt(P2));
 });
 
 // 2026-10-13 账本自身还有洞: exec_command 相对路径重定向漏记
