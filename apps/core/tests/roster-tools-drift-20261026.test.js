@@ -52,7 +52,7 @@ test('工具真源加载得到且非空 (不许把加载失败当"无漂移")', 
   const known = verify.schemaTools();
   assert.ok(known.size >= 100, 'TOOLS_SCHEMA 只加载到 ' + known.size + ' 个工具 —— 真源没加载上');
   // 抽几个必须存在的关键工具, 确认不是空壳
-  for (const t of ['task_done', 'write_file', 'exec_command', 'bazi_calc', 'hexagram_lookup']) {
+  for (const t of ['task_done', 'write_file', 'exec_command', 'gua_cast', 'hexagram_lookup']) {
     assert.ok(known.has(t), 'TOOLS_SCHEMA 里没有 ' + t);
   }
 });

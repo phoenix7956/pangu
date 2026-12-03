@@ -211,7 +211,7 @@ async function runDispatchSubagents({
       return {
         name, ok: false,
         content: 'DISPATCH_ITEM_SCOPE: 这一刀不该派 —— ' + _v.why + '。'
-          + '接下来该做的事: 用 bazi_calc 的确定性盘面, 按题目八条逐条作答。'
+          + '接下来该做的事: 用确定性盘面, 按题目八条逐条作答。'
           + '「分析出生地周围情况」= 出生地的地理环境(地形/山水/水土/气候寒暖燥湿), 用来判调候; '
           + '不是出生年代的经济社会统计(GDP/人均收入/平均工资/城镇化率/人口总数/统计公报), 不需要外网调研。',
       };

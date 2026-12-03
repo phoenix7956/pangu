@@ -15,7 +15,7 @@
  * 本文件的任务: 证明换过去的运行时判据**会咬** —— 不是空枪。
  * 三发变异:
  *   M1 把 hexagram_lookup 描述里的「卦序 1..64」改成「卦序 0..63」 ⇒ 卦序守卫必须报红
- *   M2 把 bazi_calc 的 gender 描述里的「男」删掉 ⇒ gender 守卫必须报红
+ *   M2 把某个工具的 gender 描述里的「男」删掉 ⇒ gender 守卫必须报红
  *   M3 把 stock_resolve 从家族文件里删掉 ⇒ 注册守卫必须报红
  */
 
@@ -82,10 +82,10 @@ test('M1: 把卦序改成 0..63 ⇒ 卦序守卫必须报红', () => {
   }
 });
 
-test('M2: 把 bazi_calc 的 gender 描述里「男」删掉 ⇒ gender 守卫必须报红', () => {
+test('M2: 把 fengshui_calc 的 gender 描述里「男」删掉 ⇒ gender 守卫必须报红', () => {
   const root = copyApp();
   try {
-    patchFamily(root, 'divination.js', '接受 男/女', '接受 MALE/FEMALE');
+    patchFamily(root, 'divination.js', '男/女(也认 male/female)', 'MALE/FEMALE(也认 male/female)');
     assert.ok(!genderOk(schemaOf(root)), '变异体没被 gender 守卫抓到 ⇒ 判据是空枪');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

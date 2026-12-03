@@ -8,9 +8,9 @@
  *
  * 这个问题此前**没有落点**:
  *   · 全局规则 #19 只讲 64 卦(何时起卦/何时走 hexagram_lookup),
- *     **一个字没提 bazi_calc、没提六格判局、没提「串起来」**。
+ *     **一个字没提六格判局、没提「串起来」**。
  *   · 出处台账把每一层都登得很好, 但那是给**机器**看的; 模型看不见台账。
- *   · 工具描述里 `gua_cast` 只有 9 个字符、`bazi_calc` 16 个字符 ——
+ *   · 工具描述里 `gua_cast` 只有 9 个字符 ——
  *     模型拿到的说明书等于没有(且 li 角色 schema 已 8987/9000, 塞不进去)。
  * ⇒ 本模块是那套「什么时候用哪层」的**唯一真源**: 规则、探测器、注入给模型的那一行,
  *   三处都从这里取, 不各写一份。
@@ -29,7 +29,7 @@
  *
  *   ① 阴阳五行八卦层 —— 以**五行生克 + 八卦属性**推。
  *      问的是**长期状态**: 这个人的旺衰/用神/十神、这个方位的五行、两个人的合婚。
- *      入口: bazi_calc。依据: wuxing_axioms / wuxing_strength / wuxing_yinyang。
+ *      入口: 本版未开源 (排盘引擎不在仓里)。依据: wuxing_axioms / wuxing_strength / wuxing_yinyang。
  *
  *   ② 64 卦+6 爻层 —— 以**卦爻辞 + 动爻 + 装卦**推。
  *      问的是**此刻此地的一件事**: 该不该做、何时动、往哪走。
@@ -87,7 +87,8 @@ const LAYERS = Object.freeze({
     id: 'wuxing',
     name: '阴阳五行八卦',
     covers: '长期状态: 旺衰/用神/十神/神煞/方位五行/合婚',
-    tools: ['bazi_calc'],
+    // 开源版没有排盘引擎 (真源未随仓发布) ⇒ **没有入口工具**。
+    tools: [],
     basisLayers: ['bagua_annotations:wuxing_axioms', 'bagua_annotations:wuxing_strength',
       'bagua_annotations:wuxing_yinyang', 'bagua_annotations:wuxing_map'],
   },
@@ -104,10 +105,10 @@ const LAYERS = Object.freeze({
     covers: '卦接干支: 卦给方向, 干支五行给落地(旺衰/六亲/用神)',
     //
     // 2026-10-23 第 66 批: 这一栏原来是**空数组** —— 桥有判据、有依据,
-    //   却没有入口。模型被告知「纳甲搭桥」, 手里只有 gua_cast 和 bazi_calc
-    //   两个各自独立的工具, 「搭」这个动作从来没发生过。
+    //   却没有入口。模型被告知「纳甲搭桥」, 手里只有 gua_cast 一个工具,
+    //   「搭」这个动作从来没发生过。
     // ⇒ 现在桥接在 **gua_cast 的输出里** (najia_bridge 字段): 起卦时若账本里
-    //   有真排过的盘(bazi_calc 排的), 就把桥搭好一起给。
+    //   有真排过的盘, 就把桥搭好一起给。
     //   不新开工具的原因: li 角色工具 schema 已 8987/9000, 新工具会当场顶穿
     //   守卫(cloud-reasoning-budget-20261016 T10)。
     tools: ['gua_cast'],
@@ -161,18 +162,15 @@ const ROUTES = Object.freeze({
     id: 'bazi',
     label: '生辰命理',
     layers: ['wuxing'],
-    tools: ['bazi_calc'],
-    // 2026-10-23 (第 73 批, 实跑 23:30 现场): note 里补「任意日期」这条 ——
-    //   模型不知道 bazi_calc 能排**任意一天**的盘。问「今日干支」时它拿 exec_command
-    //   去 `node -e "require('sxtwl')"` (sxtwl 是 Python 库, 必然 MODULE_NOT_FOUND),
-    //   然后 find, 然后自己用儒略日手推 —— 连试三次, 每轮 ≈70s, 277 秒才收口。
-    //   (那三次无效 exec_command 就是本批 tool_spin_guard 抓到的现场。)
-    //
-    //   为什么写在这里而不是写进 bazi_calc 的工具描述:
-    //     工具描述有硬预算 —— li 角色的 schema 已经 8987/9000, 只剩 13 字符,
-    //     而这条提示约 60 字符 ⇒ 塞进描述必然顶穿那条守卫(cloud-reasoning-budget T10)。
-    //     而这一行**只给走 bazi 层的题**看, 定向更准, 代价是零。
-    note: '八字本身就是盘, 不叠卦 —— bazi_calc 能排**任意一天**: 要今日/某日干支就把那天的日期填进去调它, 禁止用 exec_command 自己算干支',
+    // 开源版没有排盘引擎 (真源未随仓发布) ⇒ **没有入口工具**。
+    tools: [],
+    // 开源版说明: 排盘引擎 (sxtwl 万年历那一层) 没有随仓发布 ⇒ 这一路没有入口。
+    //   note 保留在路由表里, 是为了让「主人给了生辰」这类输入落到一个**如实说明**
+    //   的出口, 而不是掉进「不叠卦但也不给话」的空白。
+    //   (2026-10-23 第 73 批的现场教训仍然成立: 模型够不着排盘工具时, 会拿
+    //    exec_command 去算干支 —— 那三次无效调用就是 tool_spin_guard 抓到的。
+    //    所以 note 里那句「不许用 exec_command 自己算干支」必须留着。)
+    note: '本版没有排盘引擎, 排八字这条路不开 —— 主人生辰时如实说明, 不许用 exec_command 自己算干支',
   },
   // 一件具体事: 占问
   gua: {
@@ -215,9 +213,8 @@ const ROUTES = Object.freeze({
     id: 'combo',
     label: '卦+干支',
     layers: ['gua', 'bridge', 'wuxing'],
-    tools: ['gua_cast', 'bazi_calc'],
-    note: '卦给方向, 干支五行给落地, 纳甲搭桥 (先调 bazi_calc 排盘, 再调 gua_cast —— '
-      + '桥接在 gua_cast 的输出里, 卦与盘接好了一起给)',
+    tools: ['gua_cast'],
+    note: '卦给方向, 干支五行给落地, 纳甲搭桥 (桥要两头都有真数据才搭; 排盘这一头本版没有, 就只给卦)',
   },
   // 兜底
   chat: {

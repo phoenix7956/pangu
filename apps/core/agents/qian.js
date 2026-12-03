@@ -58,7 +58,7 @@ const ROLE_SKIP_FOR_COMPLEXITY = {
 
 const ROLES = {
   kan:    { name: 'kan',    icon: '📋', desc: '规划拆解',  tools: ['first_step', 'opportunity_check', 'critical_point_analysis', 'team_dispatch'] },
-  li:   { name: 'li',   icon: '🔍', desc: '分析研判',  tools: ['situation_check', 'trend_judgment', 'risk_assessment', 'momentum_assessment', 'main_force_analysis', 'peak_judgment', 'bazi_calc'] },
+  li:   { name: 'li',   icon: '🔍', desc: '分析研判',  tools: ['situation_check', 'trend_judgment', 'risk_assessment', 'momentum_assessment', 'main_force_analysis', 'peak_judgment'] },
  // #3 工具优先级 — Tier 1 确定性工具优先, Tier 2 GUI 仅兜底
   // 实测: LLM 看到 GUI 工具就去点 (加上 vision_act 失败率高) — 应该放最后并要求 LLM 给理由
   kun:   { name: 'kun',   icon: '⚒️', desc: '执行落地 (优先确定性工具, GUI 仅兜底)',  tools: [

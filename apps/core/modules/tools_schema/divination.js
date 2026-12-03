@@ -10,44 +10,6 @@
  */
 
 module.exports = {
-    bazi_calc: {
-      type: 'function',
-      function: {
-        name: 'bazi_calc',
-        description: '八字排盘 (sxtwl 万年历)',
-        parameters: {
-          type: 'object',
-          properties: {
-            year: { type: 'number', description: '出生年份(公历), 例 1991' },
-            month: { type: 'number', description: '出生月份(公历), 1-12' },
-            day: { type: 'number', description: '出生日(公历), 1-31' },
-            hour: { type: 'number', description: '出生小时(0-23), 默认 12 (午时). 7点=辰时' },
-            minute: { type: 'number', description: '出生分钟(0-59), 默认 0' },
-            // ⚠️ 描述必须写明接受人话 (2026-10-21 E2E 实跑):
-            //   这里原来只写 "male/female", 模型据此传 'male' 没事,
-            //   但**主人说「男」时**很多人/模型会直接传 '男',
-            //   而 python 只认 'male' → 静默当成女命 → 大运顺逆全反, 不报错。
-            //   现在边界会归一化(男/女/男命/乾/male/true/1 都认),
-            //   但描述也得说实话, 免得调用方以为只有两种写法。
-            gender: { type: 'string', description: '性别, 决定大运顺排还是逆排。接受 男/女 (也认 male/female、true/false、1/0)。**缺这个参数大运就不排** —— 顺逆判不出来时宁可留空也不能猜。' },
-            province: { type: 'string', description: '出生省/自治区/直辖市' },
-            city: { type: 'string', description: '出生城市，如北京、上海；用于真太阳时，未命中城市表则用东经120度' },
-            district: { type: 'string', description: '出生区/县' },
-            use_solar_time: { type: 'boolean', description: '是否启用真太阳时修正，默认 true' },
-            is_lunar: { type: 'boolean', description: '是否将 year/month/day 按农历解释，默认 false（阳历）' },
-            is_leap_month: { type: 'boolean', description: '农历输入是否为闰月，默认 false' },
-            liunian_months: {
-              type: 'boolean',
-              description: '是否带上每条流年下的 12 条流月明细（每月干支/十神），默认 false。'
-                + '默认不带是因为它占整个返回的 82%（实测 53,423 → 7,700 字符），'
-                + '会把结果撞上工具结果预算、被截断成模型看不见的半截。'
-                + '只问"哪一年"不需要它；用户问到"某年某月"时置 true 重调一次。'
-            }
-          },
-          required: ['year', 'month', 'day']
-        },
-        meta: { required_capabilities: ['chinese'] }}
-    },
     fengshui_calc: {
       type: 'function',
       function: {

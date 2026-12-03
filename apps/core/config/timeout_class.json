@@ -14,7 +14,7 @@
   "write": {
     "name": "本地写",
     "timeout_ms": 15000,
-    "tools": ["write_file", "file_edit", "clipboard_read", "clipboard_write", "memory_write", "cache_put", "cache_get", "cache_evict", "cache_stats", "cache_preheat", "send_wechat", "translate_text", "bazi_calc"]
+    "tools": ["write_file", "file_edit", "clipboard_read", "clipboard_write", "memory_write", "cache_put", "cache_get", "cache_evict", "cache_stats", "cache_preheat", "send_wechat", "translate_text"]
   },
 
   "exec": {

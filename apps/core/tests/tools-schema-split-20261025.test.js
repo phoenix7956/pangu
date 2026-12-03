@@ -38,6 +38,12 @@ const BASE = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'tools-
 //   (「风水」→「风水」等课程名替换), G2/G3 的 hash 基线是私有树抓的,
 //   导出树里必然不一致。开源模式下 G1/G4/G5 仍全跑, G2/G3 跳过。
 const IS_OPEN_SOURCE = fs.existsSync(path.join(APP, '64i', '.pangu-open-source'));
+// 开源导出树里**摘掉**的工具 (真源未随仓发布: 排盘引擎那一层)。
+//   基线 (130 个工具的顺序 + sha1) 是私有树抓的 ⇒ 开源树少这几个, 比对时先剔掉。
+//   不剔 ⇒ G2 会拿 undefined 算 sha1 直接抛, G3 会拿 129≠130 报红 —— 都不是真漂移。
+const REMOVED_IN_OPEN_SOURCE = ['bazi_calc'];
+const baseOrder = IS_OPEN_SOURCE ? BASE.order.filter((k) => !REMOVED_IN_OPEN_SOURCE.includes(k)) : BASE.order;
+const baseCount = IS_OPEN_SOURCE ? BASE.count - REMOVED_IN_OPEN_SOURCE.length : BASE.count;
 
 function sha12(v) {
   return crypto.createHash('sha1').update(JSON.stringify(v)).digest('hex').slice(0, 12);
@@ -48,11 +54,11 @@ function sha12(v) {
 test('G1: 130 个工具的顺序跟拆分前逐个一致', () => {
   const s = require(SCHEMA_SRC);
   const keys = Object.keys(s.TOOLS_SCHEMA);
-  assert.strictEqual(keys.length, BASE.count, `工具数变了: ${keys.length} (基线 ${BASE.count})`);
-  for (let i = 0; i < BASE.order.length; i++) {
+  assert.strictEqual(keys.length, baseCount, `工具数变了: ${keys.length} (基线 ${baseCount})`);
+  for (let i = 0; i < baseOrder.length; i++) {
     assert.strictEqual(
-      keys[i], BASE.order[i],
-      `第 ${i} 个工具变了: ${keys[i]} ≠ ${BASE.order[i]} —— 顺序会进提示词, 顺序就是语义`,
+      keys[i], baseOrder[i],
+      `第 ${i} 个工具变了: ${keys[i]} ≠ ${baseOrder[i]} —— 顺序会进提示词, 顺序就是语义`,
     );
   }
 });
@@ -60,7 +66,7 @@ test('G1: 130 个工具的顺序跟拆分前逐个一致', () => {
 test('G2: 每个工具的 schema 内容跟拆分前逐字一致 (sha1)', () => {
   const s = require(SCHEMA_SRC);
   const bad = [];
-  for (const k of BASE.order) {
+  for (const k of baseOrder) {
     const h = sha12(s.TOOLS_SCHEMA[k]);
     if (h !== BASE.hash[k]) bad.push(`${k}(${BASE.hash[k]}→${h})`);
   }
@@ -76,7 +82,7 @@ test('G2: 每个工具的 schema 内容跟拆分前逐字一致 (sha1)', () => {
 test('G3: getAllToolSchemas() 的最终形态摘要跟拆分前一致', () => {
   const s = require(SCHEMA_SRC);
   const all = s.getAllToolSchemas();
-  assert.strictEqual(all.length, BASE.count);
+  assert.strictEqual(all.length, baseCount);
   const h = crypto.createHash('sha1').update(JSON.stringify(all)).digest('hex').slice(0, 16);
   // 同上, 开源树跳过。
   if (!IS_OPEN_SOURCE) {
@@ -125,7 +131,7 @@ test('G5a: 改一个 schema 的描述 ⇒ G2 的比对必须报出漂移', () =>
 
     const s = loadTemp(root);
     const bad = [];
-    for (const k of BASE.order) {
+    for (const k of baseOrder) {
       if (sha12(s.TOOLS_SCHEMA[k]) !== BASE.hash[k]) bad.push(k);
     }
     assert.ok(bad.length > 0, '变异体没被 G2 的比对抓到 ⇒ G2 是空枪');

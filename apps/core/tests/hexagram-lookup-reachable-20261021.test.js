@@ -60,7 +60,7 @@ for (const role of ['li', 'dui', 'xun', 'zhen']) {
 
 // ④ 兜底自检: 术数真源工具不能只活在主循环白名单里
 //    (锁的是"形状" —— 下次再加一个查表工具又忘了给将灵, 这里立刻红)
-for (const t of ['bazi_calc', 'hexagram_lookup']) {
+for (const t of ['wuxing_judge', 'hexagram_lookup']) {
   const anyRoleHas = ['li', 'kun', 'dui', 'xun'].some(r => {
     const tools = roleTools(r);
     return tools && tools.includes(t);

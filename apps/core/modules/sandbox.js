@@ -61,8 +61,6 @@ const ALLOWED_TOOLS = new Set([
  // C+D-adapter: computer_use 工具组
   'computer_use_click', 'computer_use_type', 'computer_use_key', 'computer_use_drag',
   'computer_use_vision_act',
- // 八字排盘 (sxtwl 真实万年历, 不让 LLM 脑补日柱)
-  'bazi_calc',
  // macOS 权限自申请 + 拍照 + 录音 — 让盘古自己走通 "申请 → 老板点 TCC → 执行"
  // 加白名单后不再弹 sandbox 框, 只弹 macOS TCC 框 (老板只需点一次系统允许)
   'take_photo', 'record_audio', 'permission_apply',
@@ -337,8 +335,6 @@ const TOOL_TIER = {
   computer_use_click: '行', computer_use_type: '行', computer_use_key: '行',
   computer_use_drag: '行', computer_use_vision_act: '行',
   batch_execute: '行', permission_grant: '行',
- // bazi_calc — 观(只读万年历)
-  bazi_calc: '观',
   // 革 — 删/改关键/跑命令(UI 二次确认)
   exec_command: '革',
 };

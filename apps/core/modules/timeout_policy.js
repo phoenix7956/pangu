@@ -166,7 +166,7 @@ function continueNudgeText(opts) {
     '[超时收口 · 第 ' + attempt + ' 次续想]',
     '上一轮你想了 ' + (chars > 0 ? (chars + ' 字') : '很久') + '还没交出结论 —— 已经想过的部分我留在上面了, 不用从头再来。',
     '现在二选一, 别再空想:',
-    '1) 直接调一个工具把事实拿出来 (bazi_calc / hexagram_lookup / risk_assessment / task_done …);',
+    '1) 直接调一个工具把事实拿出来 (hexagram_lookup / gua_cast / risk_assessment / task_done …);',
     '2) 用一两句话给结论, 依据只引用你上面已经算出来的东西。',
   ].join('\n');
 }
