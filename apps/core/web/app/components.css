@@ -223,13 +223,16 @@
 .pg-tg-bar:hover { background: var(--surface-hover); color: var(--text); }
 .pg-tg-ico {
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 14px;
-  font-size: var(--fs-meta);
+  height: 14px;
   line-height: 1;
   color: var(--text-dim);
+  transition: transform .15s;
 }
-.pg-tg-ico::before { content: '▸'; }
-.pg-tg-bar[data-expanded='1'] .pg-tg-ico::before { content: '▾'; }
+.pg-tg-bar[data-expanded='1'] .pg-tg-ico { transform: rotate(90deg); }
 .pg-tg-label { letter-spacing: var(--ls-label); }
 .pg-tg-bar.is-running .pg-tg-ico { animation: pg-tg-pulse 1.6s ease-in-out infinite; }
 @keyframes pg-tg-pulse {

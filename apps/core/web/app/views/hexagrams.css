@@ -23,14 +23,22 @@
 
 /* ── 工作区: 左卦盘 / 右读卦 ───────────────────────────────────── */
 .pg-hex-search { width: 240px; flex: none; }
-/* 五行筛选项: 字色 = 五行墨色 (样稿 2.0 的 .seg .fx)。选中态的底色仍是
-   分段控件自己的, 字色保持五行色 —— 一眼看出「现在筛的是哪一行」。 */
+/* 五行筛选项: **色块签** (2026-12-04 第 194 批)。
+   原来是五行字色印在灰轨上 —— 浅色主题下「金」只有 2.45:1, 一眼看不出筛的是哪一行。
+   现在走共享零件 .pg-wx-chip (块底五行色 + 反色字), 四套主题恒定 ≥5.4:1。
+   「全」不是五行, 保持分段控件自己的白卡选中态。 */
 .pg-hex-fx { font-weight: 600; }
-.pg-hex-fx-金 { color: var(--metal-ink); }
-.pg-hex-fx-木 { color: var(--wood-ink); }
-.pg-hex-fx-水 { color: var(--water-ink); }
-.pg-hex-fx-火 { color: var(--fire-ink); }
-.pg-hex-fx-土 { color: var(--earth-ink); }
+/* 五行底色/字色由共享零件 .pg-wx-chip-<五行> 给 (design-system.css 唯一真源),
+   这里只管摆放。 */
+/* 摆放归页面 CSS (设计系统纪律: 零件外观只在 design-system.css 声明)。 */
+.pg-seg-i.pg-hex-fx { height: auto; padding: 5px 12px; }
+.pg-seg-i.pg-hex-fx:hover { color: var(--pg-wx-on); }
+/* 选中的五行签: 块色不能变 (白底上金只有 2.58:1), 用一圈深色环表示「正在筛它」。 */
+.pg-seg-i.pg-hex-fx.on {
+  background: var(--pg-wx);
+  color: var(--pg-wx-on);
+  box-shadow: 0 0 0 2px var(--text-strong);
+}
 /* 卦盘右上角的「多少 / 多少」: 纯计数, 不是按钮 —— 不给底色不给边框,
    只用 meta 档字号 + 弱化字色, 免得跟筛选控件抢注意力。 */
 .pg-hex-count {
@@ -193,9 +201,10 @@
 .pg-hex-seal-huo  { --pg-wx: var(--fire);  }
 .pg-hex-seal-tu   { --pg-wx: var(--earth); }
 
-/* 五行字色对照 (2026-11-04, 跟八字 .bz-wx-* / 梅花 .mh-wx-* 同一套语言):
-   五行只做**字色**, 走 --xxx-ink (墨色, 为字设计的对比度), 不铺色块。
-   卦盘格子的五行字 + 读卦面板「上卦 乾 · 金」的五行字都靠这五个类。 */
+/* 五行字色对照 (2026-11-04 立, 11-18 改判):
+   格子铺成五行色块之后, 格子里的五行字压在色块上 ⇒ 字色走 --on-xxx (反色字),
+   不是 --xxx-ink (墨色 —— 那套是写在**卡底**上的, 压到色块上会糊)。
+   读卦面板那枚五行签另走共享零件 .pg-wx-chip (见 design-system.css)。 */
 .pg-hex-wxt-金 { color: var(--on-xxx); font-weight: 600; }
 .pg-hex-wxt-木 { color: var(--on-xxx); font-weight: 600; }
 .pg-hex-wxt-水 { color: var(--on-xxx); font-weight: 600; }
@@ -230,17 +239,18 @@
   font-size: var(--fs-meta);
   color: var(--text-muted);
 }
-/* 面板里那枚五行签 (样稿 2.0 的 .wx-tag): 墨色字 + 灰底小签。
-   取代了「原色实心块印章」—— 实心块是铺色, 签是字色, 全站一条纪律。 */
+/* 面板里那枚五行签 (样稿 2.0 的 .wx-tag): **五行色块签**。
+   2026-12-04 第 194 批: 原来是「灰底 + 五行字色」, 浅色主题下金字 2.40:1 —— 挂在那儿
+   几乎看不见是金还是别的什么。现在走共享零件 .pg-wx-chip (块底五行色 + 反色字)。 */
 .pg-hex-d-mark { flex: none; }
 .pg-hex-wxtag {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 1px 7px;
+  height: auto;
+  min-width: 1.6em;
+  padding: 2px 7px;
   border-radius: var(--r-xs);
-  background: var(--muted);
-  color: var(--hx, var(--text));
   font-family: var(--font-ui);
   font-size: var(--fs-meta);
   font-weight: 600;

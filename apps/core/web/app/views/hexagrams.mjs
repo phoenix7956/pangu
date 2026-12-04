@@ -50,11 +50,15 @@ import { yaoEntry, TRIGRAM_WX } from '../lib/yao.mjs';
 
 // 五行 → 色记类名。
 //
-// 为什么五行色只当「记号」不当字色/底色: 老板 10-27 用 macOS 取色器在课件上逐个
-// 采的五行原色是**极高饱和**的 (金 #FFEE00 / 木 #00FF1D), 当文字色用在白底上
-// 对比度只有 1.17:1 / 1.33:1 —— 看不见。所以卦盘上五行只留**一根 3px 竖条**
-// (原色一字不改), 字走灰; 读卦面板里那枚「印章」是例外 (26px 实心块 + --on-xxx
-// 的字, 对比度 ≥4.5:1), 全屏只此一枚。
+// 五行色在这页有**两种**承载方式 (老板 11-18 重采色板, 12-04 第 194 批定的):
+//   · 卦盘格子 = **五行色底 + --on-xxx 反色字** —— 整块底色本身就是五行身份
+//     (老板点名这页「颜色看得清」: 色块底 + 反色字, 块内对比度四主题恒定 ≥5.4:1);
+//   · 五行签 / 筛选按钮 = 共享零件 .pg-wx-chip (块底五行色 + 反色字)。
+//
+// 为什么不是「五行彩字」: 10-27 老板在课件上逐个采的那套是**极高饱和**的
+// (金 #FFEE00 / 木 #00FF1D), 当字色印在白底上只有 1.17:1 / 1.33:1 —— 看不见。
+// 11-18 换成现在这套 (金 #C99700 / 土 #6E5A4A / 木 #0B7A3B / 火 #C22A1E / 水 #0E5FD8),
+// 四套主题同值 —— **一个字都不许再改**。
 const WUXING = {
   '金': { cls: 'pg-hex-seal-jin' },
   '木': { cls: 'pg-hex-seal-mu' },
@@ -72,13 +76,16 @@ const wxInk = (wx) => WX_TOKEN[wx] ? 'var(--' + WX_TOKEN[wx] + '-ink)' : '';
 const wxBlock = (wx) => WX_TOKEN[wx] ? 'var(--' + WX_TOKEN[wx] + ')' : '';
 const wxOn = (wx) => WX_TOKEN[wx] ? 'var(--on-' + WX_TOKEN[wx] + ')' : '';
 
-/** 五行记号 (卦盘格子里用): 3px 原色竖条 + 灰字。
+/** 五行记号 (卦盘格子里用): 五行字 (走 --on-xxx 反色字) + 已退休的竖条。
  *
  * 第 168 批: 原来这里是一颗灰药丸 (竖条 + 同色淡底 + 药丸底), 64 个格子
  * 一字排开就是 64 颗灰药丸 —— 跟爻柱一起把这一页糊死。现在药丸底去掉:
  * 竖条还是那个原色 (一个字不许改), 字走灰 —— 64 个格子排过去是一列记号,
  * 颜色只点一下, 不抢卦名的戏。
  * (金 #FFEE00 纯色在白纸上几乎看不见 —— 竖条给 3px 宽 + 11px 高, 靠字认五行。)
+ *
+ * 11-18: 格子**铺成五行色块**了 ⇒ 那根竖条跟整块同色 = 冗余, CSS 里已 `display:none`。
+ * 五行身份由整块底色承载, 竖条退休 (类还留着, 免得数据侧的映射断掉)。
  */
 function wxMark(wuxing) {
   const w = WUXING[wuxing];
@@ -90,11 +97,14 @@ function wxMark(wuxing) {
   return box;
 }
 
-/** 详情页那枚五行签 (样稿 2.0 的 .wx-tag): 墨色字 + 灰底小签。
- * 取代了第 143 批的「原色实心块印章」—— 实心块是铺色, 签是字色,
- * 跟全站「五行只做字色」一条纪律。颜色走面板上的 --hx (选哪卦换哪卦)。 */
+/** 详情页那枚五行签 (样稿 2.0 的 .wx-tag): **五行色块签**。
+ * 2026-12-04 第 194 批: 原来是「灰底 + 五行字色」—— 浅色主题下「金」只有 2.40:1,
+ * 挂在那儿几乎看不出是金。现在走共享零件 .pg-wx-chip (块底五行色 + 反色字),
+ * 四套主题恒定 ≥5.4:1, 色值一个字都没改。 */
 function wxTag(wuxing) {
-  return el('span', { class: 'pg-hex-wxtag' }, wuxing || '');
+  return el('span', {
+    class: 'pg-hex-wxtag pg-wx-chip' + (wuxing ? ' pg-wx-chip-' + wuxing : ''),
+  }, wuxing || '');
 }
 
 export async function render(root) {
@@ -134,9 +144,12 @@ export async function render(root) {
   const seg = el('div', { class: 'pg-seg pg-hex-filter', role: 'group', 'aria-label': '按五行筛选' });
   const segItems = [];
   for (const w of ['', '金', '木', '水', '火', '土']) {
-    // 样稿 2.0: 五行筛选项字色 = 五行墨色 (.pg-hex-fx)
+    // 2026-12-04 第 194 批: 五行筛选项走**色块签** (共享零件 .pg-wx-chip) ——
+    // 原来字色印在灰轨上, 浅色主题下「金」只有 2.45:1, 筛的是哪一行看不出来。
+    // 「全」不是五行, 不挂色块签, 保持分段控件自己的白卡态。
     const b = el('button', {
-      class: 'pg-seg-i' + (w ? ' pg-hex-fx pg-hex-fx-' + w : '') + (wuxingFilter === w ? ' on' : ''),
+      class: 'pg-seg-i' + (w ? ' pg-hex-fx pg-hex-fx-' + w + ' pg-wx-chip pg-wx-chip-' + w : '')
+        + (wuxingFilter === w ? ' on' : ''),
       type: 'button',
     }, w || '全');
     b.addEventListener('click', () => {

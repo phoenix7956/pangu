@@ -120,32 +120,44 @@
   --dur: 180ms;
   --ease: cubic-bezier(.25, 1, .5, 1);
 
-  /* ── 五行色: 老板亲手采的原值, 三套主题同值 ───────────────────
-     只写在 :root 一处 (三套主题共享), 免得三份拷贝慢慢走样。
-       --xxx      色块底色 (老板原值)
-       --xxx-ink  文字档 (同原值, 写在做五行字的卡底上)
+  /* ── 五行色: 老板 2026-11-18 亲手重采的一套, 四套主题同值 ─────────
+     只写在 :root 一处 (四套主题共享), 免得四份拷贝慢慢走样。
+       --xxx      色块底色
+       --xxx-ink  文字档 (同色值, 写在做五行字的卡底上)
        --on-xxx   写在这个色块上的字色
-     高饱和 ⇒ 只能当色块/字色, 绝不当底色铺大面积。 */
-  --wood: #00FF1D;
-  --wood-ink: #00FF1D;
-  --on-wood: #0A0A0A;
-  --wood-glow: rgba(0, 255, 29, .14);
-  --fire: #FF0000;
-  --fire-ink: #FF0000;
-  --on-fire: #0A0A0A;
-  --fire-glow: rgba(255, 0, 0, .14);
-  --earth: #B28C21;
-  --earth-ink: #B28C21;
-  --on-earth: #0A0A0A;
-  --earth-glow: rgba(178, 140, 33, .14);
-  --metal: #FFEE00;
-  --metal-ink: #FFEE00;
+
+     ⚠ 2026-11-18 (第 178~193 批): 老板把 10-27 课件上那套高饱和原值
+        (木 #00FF1D / 火 #FF0000 / 土 #B28C21 / 金 #FFEE00 / 水 #0E70F2)
+        整个换掉了 —— 起因是「六十四卦/八字/梅花在浅色主题下五行色看不清」
+        (第 180 批), 之后又连着三轮按「金=纯金、土=灰棕」拉开明度
+        (182~186 批), 最后第 193 批把四套主题统一成现在这一套:
+            金 #C99700 / 土 #6E5A4A / 木 #0B7A3B / 火 #C22A1E / 水 #0E5FD8
+        ⇒ 守卫 (tests/helpers/wuxing_color.js) 的 BOSS 色板也跟着换成这一套,
+          否则 121w-2 / 122w-1 / 128w-* 会一直红着 (10-27 那批的老口径)。
+
+     金是五个里唯一高亮的 ⇒ 它上面的字用深墨 (--on-metal #0A0A0A),
+     其余四个用白字 —— 五行色块上的字**逐个**都 ≥ 4.5:1
+     (实测 5.44 / 5.76 / 6.51 / 7.49 / 5.76, 121w-5 那条判据盯着)。 */
+  --wood: #0B7A3B;
+  --wood-ink: #0B7A3B;
+  --on-wood: #FFFFFF;
+  --wood-glow: rgba(11, 122, 59, .14);
+  --fire: #C22A1E;
+  --fire-ink: #C22A1E;
+  --on-fire: #FFFFFF;
+  --fire-glow: rgba(194, 42, 30, .14);
+  --earth: #6E5A4A;
+  --earth-ink: #6E5A4A;
+  --on-earth: #FFFFFF;
+  --earth-glow: rgba(110, 90, 74, .14);
+  --metal: #C99700;
+  --metal-ink: #C99700;
   --on-metal: #0A0A0A;
-  --metal-glow: rgba(255, 238, 0, .14);
-  --water: #0E70F2;
-  --water-ink: #0E70F2;
+  --metal-glow: rgba(201, 151, 0, .14);
+  --water: #0E5FD8;
+  --water-ink: #0E5FD8;
   --on-water: #FFFFFF;
-  --water-glow: rgba(14, 112, 242, .14);
+  --water-glow: rgba(14, 95, 216, .14);
 
   /* ── 来源色 (第 170 批): 技能来源的身份色 ─────────────────────
      以前这四个色值**硬编码在页面 CSS 里** (views.css) —— 颜色属于

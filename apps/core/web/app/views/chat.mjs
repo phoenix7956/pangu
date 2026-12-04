@@ -775,7 +775,8 @@ export async function render(root) {
       role: 'button', 'aria-expanded': bar.expanded ? 'true' : 'false',
       'data-expanded': bar.expanded ? '1' : '0',
     });
-    barEl.appendChild(el('span', { class: 'pg-tg-ico', 'aria-hidden': 'true' }));
+    barEl.appendChild(elHTML('span', { class: 'pg-tg-ico', 'aria-hidden': 'true' },
+      iconHTML('chevron-right', 13)));
     barEl.appendChild(el('span', { class: 'pg-tg-label' },
       bar.expanded
         ? ('' + bar.count + ' 次工具动作 · 点收起')

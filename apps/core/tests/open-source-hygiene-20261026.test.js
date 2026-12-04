@@ -115,12 +115,18 @@ test('③ 被跟踪文件里没有疑似真密钥', () => {
     [/\b[0-9a-f]{64}\b/, 'hex token'],
   ];
   const ALLOW = /sk-REPLACE-ME|sk-\.\.\.|sk-ant-\.\.\.|sk-cp-\.\.\./;
+  // 内容哈希**不是密钥**: 题库清单里的 catalog_hash
+  //   (tools/eval/bench/v1/manifest.json) 是 sha256 内容指纹, 公开的。
+  //   但 64 位 hex 这个形状跟真密钥一模一样 ⇒ 只能按「它是哪个字段的值」来放行,
+  //   不能整体关掉 hex 这一条 (那才是把守卫变成装饰)。
+  const ALLOW_HASH_FIELD = /"[A-Za-z0-9_]*(?:hash|digest|checksum|sha1|sha256|md5)[A-Za-z0-9_]*"\s*:\s*"[0-9a-f]{16,}"/i;
   const hits = [];
   for (const rel of TRACKED) {
     const text = readTracked(rel);
     if (!text) continue;
     text.split('\n').forEach((line, i) => {
       if (ALLOW.test(line)) return;
+      if (ALLOW_HASH_FIELD.test(line)) return;
       for (const [re, name] of PATTERNS) {
         if (re.test(line)) hits.push(`${rel}:${i + 1} [${name}]: ${line.trim().slice(0, 100)}`);
       }
@@ -378,6 +384,9 @@ test('⑨ 仓库地址单一真源 (package.json) ⇒ README / CI 引用必须�
 test('⑨ 开源导出脚本在位, 且它的体检能跑', () => {
   const script = path.join(ROOT, 'scripts', 'publish-open-source.js');
   assert.ok(fs.existsSync(script), 'scripts/publish-open-source.js 不在 —— 开源树导出没工具');
-  const out = execFileSync('node', [script, '--check'], { cwd: ROOT, encoding: 'utf8' });
+  // 用 process.execPath (跑这个测试的那个 node) 而不是硬写 'node' ——
+  //   写死 'node' 的话, PATH 里没有 node 的环境 (打包后的运行时 / 沙箱)
+  //   会直接 spawnSync ENOENT, 守卫变成「环境坏了就红」。
+  const out = execFileSync(process.execPath, [script, '--check'], { cwd: ROOT, encoding: 'utf8' });
   assert.ok(/体检通过/.test(out), '导出脚本的体检没过:\n' + out);
 });

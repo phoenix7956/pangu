@@ -172,10 +172,13 @@ test('139-5: 索引页不许硬编码色值 —— 色值唯一真源是 themes.
   const hex = [...css.matchAll(/#[0-9a-fA-F]{3,8}\b/g)].map(m => m[0]);
   assert.deepStrictEqual(hex, [],
     '索引页里不许出现十六进制色值 (换主题会漂): ' + hex.join(', '));
-  // 五行原值一个都不许被复制到这一页 (页面用 var(--wood) 等令牌)
-  for (const wuxing of ['00FF1D', 'FF0000', 'B28C21', 'FFEE00', '0E70F2']) {
+  // 五行色一个都不许被复制到这一页 (页面用 var(--wood) 等令牌)。
+  // ⚠ 口径跟着**当前**色板走 (老板 11-18 重采的那套): 早先盯的是 10-27 的高饱和
+  //   原值 (木 #00FF1D …), 那套 11-18 就整体换掉了 ⇒ 照旧盯它等于盯一个不存在的东西,
+  //   守卫永远不会响 (跟悬空引用一个毛病)。所以这里必须盯**现在**这五个值。
+  for (const wuxing of ['0B7A3B', 'C22A1E', '6E5A4A', 'C99700', '0E5FD8']) {
     assert.ok(!PAGE_SRC.toUpperCase().includes(wuxing),
-      '五行原值 ' + wuxing + ' 被复制进索引页了 —— 只许走 var(--xxx) 令牌');
+      '五行色 ' + wuxing + ' 被复制进索引页了 —— 只许走 var(--xxx) 令牌');
   }
   assert.ok(PAGE_SRC.includes('href="themes.css"'),
     '索引页必须引工作台的主题文件 (令牌单一真源)');

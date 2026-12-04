@@ -297,18 +297,22 @@ test('界面里不许出现本机绝对路径', () => {
 
 // ── ⑦ 五行色原值一字不改 ────────────────────────────────────────
 
-test('五行色原值一字不改', () => {
+test('五行色 = 老板那一套, 一字不改', () => {
   const css = readCss('themes.css');
+  // 2026-11-18 (第 178~193 批): 老板**重采**了整套五行色 (来历见
+  //   tests/helpers/wuxing_color.js): 高饱和那套 (木 #00FF1D …) 浅色主题下看不清,
+  //   换成金 #C99700 / 土 #6E5A4A / 木 #0B7A3B / 火 #C22A1E / 水 #0E5FD8,
+  //   四套主题同值。旧口径 (10-27 课件原值) 从 11-18 起就一直红着。
   const expect = {
-    '--wood': '#00FF1D',
-    '--fire': '#FF0000',
-    '--earth': '#B28C21',
-    '--metal': '#FFEE00',
-    '--water': '#0E70F2',
+    '--wood': '#0B7A3B',
+    '--fire': '#C22A1E',
+    '--earth': '#6E5A4A',
+    '--metal': '#C99700',
+    '--water': '#0E5FD8',
   };
   for (const [k, v] of Object.entries(expect)) {
     const re = new RegExp(k + '\\s*:\\s*' + v.replace('#', '#'), 'i');
-    assert.ok(re.test(css), `${k} 必须是 ${v} (老板 10-27 亲手采的原值)`);
+    assert.ok(re.test(css), `${k} 必须是 ${v} (老板 2026-11-18 重采的那一套)`);
   }
 });
 

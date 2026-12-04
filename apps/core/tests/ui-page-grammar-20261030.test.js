@@ -48,6 +48,8 @@ const PAGE_CSS = [
   'views/qimen.css',
   'views/bazhai.css',
   'views/liuren.css', 'views/mianxiang.css',
+  // 演化图页 (公版视图): 私有树也在这儿 —— 它是页面层 CSS, 一样只许改摆放。
+  'views/evolution.css',
 ].filter(_onDisk);
 
 /** 页面层 JS —— 十页。 */
@@ -58,6 +60,8 @@ const PAGE_JS = [
   'views/qimen.mjs',
   'views/bazhai.mjs',
   'views/liuren.mjs', 'views/mianxiang.mjs',
+  // 演化图页 (公版视图): 私有树也在这儿 —— 它是页面层 JS, 一样不许手搓区块壳。
+  'views/evolution.mjs',
 ].filter(_onDisk);
 
 /**
@@ -128,6 +132,8 @@ test('170-3: 页面层 CSS 的圆角只许走令牌', () => {
       const v = m[1].trim();
       const ok = /^var\(--r-[a-z]+\)$/.test(v)
         || v === '0' || v === '50%' || v === 'inherit' || v === '999px'
+        // var(--r-x, fallback) 带默认值的写法也是走令牌 (回退值只为无令牌环境兜底)
+        || /^var\(--r-[a-z]+,\s*\d+(\.\d+)?px\)$/.test(v)
         || /^0 var\(--r-[a-z]+\) var\(--r-[a-z]+\) 0$/.test(v)
         || /^0 0 var\(--r-[a-z]+\) var\(--r-[a-z]+\)$/.test(v);
       if (!ok) bad.push(rel + ' :: border-radius: ' + v);
@@ -225,7 +231,9 @@ test('视图 .mjs 全过 node --check (语法守卫, 第 225 批)', () => {
   const views = path.resolve(__dirname, '../web/app/views');
   const files = fs.readdirSync(views).filter((f) => f.endsWith('.mjs'));
   for (const f of files) {
-    execFileSync('node', ['--check', path.join(views, f)], { stdio: 'pipe' });
+    // 用 process.execPath (跑这个守卫的那个 node) —— 写死 'node' 的话,
+    //   PATH 里没有 node 的环境直接 spawnSync ENOENT, 守卫变成「环境坏了就红」。
+    execFileSync(process.execPath, ['--check', path.join(views, f)], { stdio: 'pipe' });
   }
   assert.ok(files.length >= 4, 'views 目录应有 .mjs 视图文件');
 });

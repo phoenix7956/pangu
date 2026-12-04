@@ -1077,6 +1077,53 @@
 .pg-wxg-火 { color: var(--fire-ink); }
 .pg-wxg-土 { color: var(--earth-ink); }
 
+/* ── 五行色块签 (第 194 批, 2026-12-04) ────────────────────────────
+ * 五行**标记位** (签 / 标签 / 筛选按钮上的那个「金」字) 一律走这块。
+ *
+ * 为什么不用字色 —— 实测 (老板 11-18 重采的那套色板, 四套主题同值):
+ *   浅色卡底 #FBFCFB: 木 5.29 / 火 5.60 / 土 6.33 / 水 5.60 / **金 2.58**
+ *   深色卡底 #192421: **木 2.93 / 火 2.77 / 土 2.45 / 水 2.77** / 金 6.01
+ *   ⇒ 同一套色板, 一半场景压在 4.5:1 (WCAG 正文线) 底下 —— 主题一换就塌,
+ *     而且塌的永远是「金」(浅底) 或「木火土水」(深底), 谁先谁后没法靠调色解决。
+ *
+ * 块底 = 五行色, 块内字 = --on-*(白字; 金是五个里唯一高亮, 配深墨 #0A0A0A):
+ *   木 5.44 / 火 5.76 / 土 6.51 / 金 7.46 / 水 5.76
+ *   —— **四套主题完全一样**, 因为块自带底色, 不吃主题底。
+ *
+ * 色值一个字都没改 (还是老板 11-18 亲手采的那五个), 只改**承载方式**:
+ * 从「拿五行色当字色」改成「拿五行色当块色」——
+ * 这正是六十四卦页卦宫格子的做法 (老板 2026-12-04 点名那页: 颜色看得清)。
+ *
+ * 纪律: **标记位**走块签; **字位**分两种 ——
+ *   · 大字位 (天干地支干支、日主、大运流年干支) 也走块签:
+ *     实测深色主题下「戊」「己」只有 3.02:1, 老板 12-04 「五行必须看清楚」
+ *     ⇒ 字位不达 AA 的那几个, 一律换成块签 (色值一个字没改, 只换承载);
+ *   · 剩下的字位 (卦名、十神、喜忌档位) 仍走字色 (--xxx-ink),
+ *     那是老板 10-27 拍板的「不用块, 直接用颜色的字」。
+ */
+.pg-wx-chip {
+  --pg-wx: var(--text-dim);
+  --pg-wx-on: var(--card);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.5em;
+  height: 1.5em;
+  padding: 0 .32em;
+  border-radius: var(--r-xs);
+  background: var(--pg-wx);
+  color: var(--pg-wx-on);
+  font-family: var(--font-ui);
+  font-size: var(--fs-meta);
+  font-weight: 600;
+  line-height: 1;
+}
+.pg-wx-chip-金 { --pg-wx: var(--metal); --pg-wx-on: var(--on-metal); }
+.pg-wx-chip-木 { --pg-wx: var(--wood);  --pg-wx-on: var(--on-wood); }
+.pg-wx-chip-水 { --pg-wx: var(--water); --pg-wx-on: var(--on-water); }
+.pg-wx-chip-火 { --pg-wx: var(--fire);  --pg-wx-on: var(--on-fire); }
+.pg-wx-chip-土 { --pg-wx: var(--earth); --pg-wx-on: var(--on-earth); }
+
 /* ── 首屏: 入口区 + 今天读数 ───────────────────────────────────── */
 .pg-agent-start { width: 100%; max-width: 640px; }
 .pg-agent-start-k {
