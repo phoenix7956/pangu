@@ -502,49 +502,10 @@ function hasArtifactEvidence(answer, evidenceText) {
   return anchored >= 2 || (anchored >= 1 && writeProof && numRefs.length >= 1);
 }
 
-// 2026-10-28 第 129 批: 「做题」类问题的两道判据 (配套说明见 isAligned 里的分流)。
-//
-// 为什么单独写在这儿而不是内联: isAligned 是盘古最老的一道门, 改它要留证据 ——
-//   判据 = 主人话里出现「做题/看题/逐条答」这类**做题指令**, 且话里没有卦味
-//   (卦象题也有「做题」, 但那不是排盘八条, 走词法门才对)。
-function isBatchItemQuestion(question) {
-  const q = String(question || '');
-  if (!q) return false;
-  if (/(卦|占卜|梅花|起卦|易经)/.test(q)) return false;
-  return /(做题|看清楚题目|看题|逐条答|照题目|按题目)/.test(q);
-}
-
-// 覆盖关键词的唯一真源在 modules/bazi_items.js (别在这里另抄一份 —— 两份同义文本改一次就漂)。
-function itemCoverageKeys() {
-  try {
-    const keys = require('./bazi_items').COVER_KEYS;
-    if (Array.isArray(keys) && keys.length) return keys;
-  } catch (_) { /* 模块不在就退到空表 */ }
-  return [];
-}
-
 function isAligned(question, answer, evidenceText = '') {
   const q = normalize(question);
   const a = normalize(answer);
   if (!q || !a || q.length < 6) return true;
-  // 2026-10-28 第 129 批: 「做题」类问题改用**覆盖检查**, 不用词法重叠。
-  //
-  // 现场 (2026-10-27 23:40, 会话 15567183): 老板发课件《排盘样例》图 +「做题，看清楚题目」。
-  //   主人这一轮的话里**一个内容词都没有**(做题/看清楚/题目) ⇒ 词法门判它「零命中 = 跑题」=
-  //   判死, 主人收到的会是「我没有拿到与原问题对齐的答案」。
-  //   这跟 2026-10-26 第 104 批那起「正确答案被对齐门吃掉」是同一个病。
-  //
-  // 这条路上词法门**本来就用不了** —— 问题没有内容词, 拿什么算重叠?
-  // ⇒ 改成**正向覆盖检查**: 答案必须点到课件八条里的若干条
-  //   (身强身弱/喜用用神/原局十神/身一体/财运/婚姻感情/大运流年/出生地),
-  //   点到才算答了这道题; 一个都不点 = 没按题目答, 拦。
-  //
-  // 题目清单真源 = modules/bazi_items.js 的 ITEMS (不许在这里另抄一份)。
-  if (isBatchItemQuestion(question)) {
-    const covered = itemCoverageKeys().filter(k => a.indexOf(k) >= 0);
-    if (covered.length >= 3) return true;
-    // 覆盖不够 → 落到下面的常规判据 (万一主人在问别的, 词法门还能给出路)。
-  }
   // 2026-10-25 (第 84 批 b): 「主人问盘古自己的源码」这条路上, 编排话术守卫要让位。
   //
   // 现场 (2026-10-25 probe83b-fixed, 综合稿 5671 字):

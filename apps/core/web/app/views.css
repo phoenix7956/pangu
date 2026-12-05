@@ -211,13 +211,6 @@
 .pg-hist-turn.is-user .pg-hist-turn-who { color: var(--primary); }
 .pg-hist-turn-text { font-size: var(--fs-body); line-height: 1.7; white-space: pre-wrap; max-height: 132px; overflow-y: auto; }
 
-/* 第 146 批: 梅花页的样式**唯一真源是 views/meihua.css**。
-   下面这几条是第 144 批重做前的旧版, 留着就是「改一处不生效」的陷阱:
-     .pg-mh-input / .pg-mh-btns        —— 新版 mjs 里已经不用这两个类
-     .pg-mh-card.is-accent            —— 新版用 is-primary / is-secondary
-     .pg-mh-yao-bar.is-moving         —— 新版把 is-moving 挂在 .pg-mh-yao 上
-     .pg-mh-yao-moving                —— 新版改用 .pg-mh-yao-dot
-   真正还活着的 .pg-mh-moving 已合并进 meihua.css。 */
 /* ── 侧栏会话列表 (SessionSidebar) ────────────────────────────── */
 .pg-sessions { margin: 8px; }
 .pg-sessions-toggle { width: 100%; }

@@ -2,7 +2,7 @@
 //
 // 事件名 (现场实测 :18901, 2026-10-27):
 //   status / thinking / stream_delta / tool_call / tool_result / agent_progress /
-//   execution_path / final / done / error / gua (梅花起卦的附带事件)
+//   execution_path / final / done / error / gua (起卦的附带事件)
 // data 一律是 JSON。
 
 /**

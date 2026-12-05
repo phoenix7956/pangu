@@ -285,6 +285,14 @@ test('⑥ OpenClaw 桌面工作台外壳 (根 AGENTS/SOUL/IDENTITY/USER, skills/
       assert.ok(!/openclaw|BOOTSTRAP\.md|\/concepts\/agent-workspace/i.test(text),
         '导出树里的 AGENTS.md 是 OpenClaw 工作台模板 —— 应该是项目自己的指南');
       assert.ok(/Pangu|盘古/.test(text), '导出树里的 AGENTS.md 不像项目指南');
+      //   项目指南是**开源版的脸面** —— 它列的每个页面都得是公开仓真有的。
+      //   私有轨的成品界面名 (梅花起卦 / 八字排盘 / …) 出现在这里 = 开源版在自家
+      //   指南里承诺一个根本不存在的能力 (那两条轨是要单独收费的, 不在本仓)。
+      for (const name of ['梅花起卦', '八字排盘', '排盘', '奇门遁甲', '八宅风水',
+        '小六壬', '紫微斗数', '合婚', '面相', '掌相']) {
+        assert.ok(!text.includes(name),
+          '导出树的 AGENTS.md 里不许出现私有轨的名字「' + name + '」');
+      }
     }
   }
 });
@@ -379,14 +387,17 @@ test('⑨ 仓库地址单一真源 (package.json) ⇒ README / CI 引用必须�
 });
 
 // ─────────────────────────────────────────────────────────────
-// ⑩ 导出脚本自己在位
+// ⑩ 私有树那套导出工具**不许**进公开仓
 // ─────────────────────────────────────────────────────────────
-test('⑨ 开源导出脚本在位, 且它的体检能跑', () => {
+//   为什么: 导出脚本的排除清单等于**私有产品线的全名单** (哪几条轨被拆走了、
+//   连文件路径带哪几个字都写着)。公开仓带着它 = 把自己的产品地图贴出去。
+//   ⇒ 公开仓不需要导出工具 —— 它**就是**发布物; 体检由本文件其余各条兜着。
+test('⑨ 开源仓里不许有私有树的导出工具', () => {
   const script = path.join(ROOT, 'scripts', 'publish-open-source.js');
-  assert.ok(fs.existsSync(script), 'scripts/publish-open-source.js 不在 —— 开源树导出没工具');
-  // 用 process.execPath (跑这个测试的那个 node) 而不是硬写 'node' ——
-  //   写死 'node' 的话, PATH 里没有 node 的环境 (打包后的运行时 / 沙箱)
-  //   会直接 spawnSync ENOENT, 守卫变成「环境坏了就红」。
-  const out = execFileSync(process.execPath, [script, '--check'], { cwd: ROOT, encoding: 'utf8' });
-  assert.ok(/体检通过/.test(out), '导出脚本的体检没过:\n' + out);
+  assert.ok(!fs.existsSync(script),
+    'scripts/publish-open-source.js 不该在公开仓里 —— 它的排除清单会暴露私有产品线');
+  // 顺带看一眼根 package.json: 别把发布脚本挂进 npm scripts
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.ok(!pkg.scripts || !pkg.scripts['publish:oss'],
+    'package.json 里不该有 publish:oss —— 公开仓不需要再导出一遍');
 });

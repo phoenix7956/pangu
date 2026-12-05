@@ -34,11 +34,10 @@ const { execFileSync } = require('node:child_process');
 const CORE = path.join(__dirname, '..');
 const APP = path.join(CORE, 'web', 'app');
 const REPO = path.join(CORE, '..', '..');
-// 2026-11-26: 开源导出树把 7 轨 (梅花/奇门/八宅/合婚/紫微/小六壬/面相) 视图全剥,
-//   这些「视图齐全」的 UI 守卫是**私有树不变量**。开源模式下剔除 7 轨视图名,
-//   公版视图 (chat/team/hexagrams/history/marketplace/status/settings) 照验。
+// 开源版: 只验公版视图 (chat/team/hexagrams/history/marketplace/subagents/status/settings)。
+//   私有轨的视图名不进公开仓 —— 那份清单等于产品地图, 不该挂在仓里。
 const IS_OPEN_SOURCE = fs.existsSync(path.join(CORE, '64i', '.pangu-open-source'));
-const TRACK_VIEWS = new Set(['meihua', 'qimen', 'bazhai', 'liuren', 'hehun', 'ziwei', 'mianxiang']);
+const TRACK_VIEWS = new Set();
 
 const html = fs.readFileSync(path.join(APP, 'index.html'), 'utf8');
 const appSrc = fs.readFileSync(path.join(APP, 'app.mjs'), 'utf8');
@@ -133,8 +132,6 @@ test('116-2: 侧栏分组和路径跟原版一致', () => {
   const _ITEMS = [
     ['工作台', './'],
     ['自动化', 'team'],
-    ['梅花起卦', 'meihua'],    // 开源树无 meihua 视图, 下面 ITEMS 过滤剔除
-    // (八字排盘已拆离)
     ['六十四卦', 'hexagrams'],
     ['历史档案', 'history'],
     ['工具集', 'marketplace'],
@@ -181,8 +178,7 @@ test('116-4: ⌘K / Ctrl+K 能调出令符, 方向键 + Enter + Esc 都在', () 
   );
   const NAMES = ['工作台', '自动化', '六十四卦',
     '历史档案', '工具集', '将灵', '状态', '系统设置'];
-  // 开源树剥了 meihua 视图 ⇒ 令符清单里没有「梅花起卦」, 该项只验私有树
-  const _NAMES = NAMES.filter((n) => !(IS_OPEN_SOURCE && TRACK_VIEWS.has(n === '梅花起卦' ? 'meihua' : n)));
+  const _NAMES = NAMES.filter((n) => !TRACK_VIEWS.has(n));
   for (const name of _NAMES) {
     assert.ok(cmds.includes("'" + name + "'"), '令符清单缺「' + name + '」');
   }
@@ -192,7 +188,7 @@ test('116-4: ⌘K / Ctrl+K 能调出令符, 方向键 + Enter + Esc 都在', () 
 
 // ── 116-5 九个视图 ───────────────────────────────────────────────
 test('116-5: 九个视图都在路由表里, 且每个都导出 render', () => {
-  const _VIEWS = ['chat', 'team', 'meihua', 'hexagrams', 'history',
+  const _VIEWS = ['chat', 'team', 'hexagrams', 'history',
     'marketplace', 'subagents', 'status', 'settings'];
   const VIEWS = _VIEWS.filter((v) => !(IS_OPEN_SOURCE && TRACK_VIEWS.has(v)));
   for (const v of VIEWS) {

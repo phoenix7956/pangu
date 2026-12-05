@@ -69,14 +69,12 @@ const NODE_BUILTINS = new Set([
  * 代价 = 清单会漂 ⇒ 守卫 C 补上(见 findOrphanShushuModules)。
  */
 const MODULE_SERVICES = [
-  // 八字侧
-  'bazi_intent',          // 生辰意图识别 → 入口分流(有生辰不起卦)
-  'bazi_chart_facts',     // 排盘事实(四柱/十神/藏干…)
-  'bazi_strength',        // 六格三态中层(排盘 → 生我/我生/克我/我克/同我/彼)
-  // 批命「做题」口径 + 绕路闸门 (第 129 批, 2026-10-28):
-  //   课件八条(题目原文照抄)与「出生地周围情况 = 出生地地理环境/调候」的唯一真源,
-  //   同时是「不许为这一条派刀去查时代统计」那道闸门。
-  'bazi_items',
+  // 十神/地支关系的事实层 (公版表编排: 64i/bazi/ten_gods.js + zhis_relations.js)。
+  //   注意它**留在这里是有依赖的**: chart_fidelity / chart_claim_guard /
+  //   chart_answer_gate / najia_bridge 四个公版守卫都要 require 它
+  //   ⇒ 排盘引擎 (bazi_calc) 拆走了, 但查表层还得留着, 否则四个守卫集体失效。
+  //   私有轨是「引擎 + 排盘页 + 课件八条」, 不是这一层。
+  'bazi_chart_facts',     // 四柱 → 十神/藏干/地支关系 (确定性查表, 不调 LLM)
   // 卦侧
   'gua_engine',           // 梅花真起卦(本卦/互卦/变卦/体用/六亲)
   'gua_block',            // 卦象块前置注入

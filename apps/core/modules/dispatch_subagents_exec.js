@@ -190,33 +190,6 @@ async function runDispatchSubagents({
         + '若这活本来就该自己动手做, 就别派活。',
     };
   }
-  // 2026-10-28 第 129 批: 派活闸门 —— 拦「把命理题派成史实调研」。
-  //
-  // 现场 (2026-10-27 23:40, 会话 15567183): 主 agent 派的这一刀原文是
-  //   「查证「1975年(尤其中四川省/成都)居民家庭周边的实际生活环境」, 为一份1975年2月8日
-  //     出生四川者的**八字命理报告**提供「出生地周围情况」一节的事实底座」——
-  //   命理 + 时代统计, 两样齐了 ⇒ 这刀从一开始就不该派。
-  //   派出去之后: 子 agent 4 条 web_search + 若干 web_fetch(每次 30s 超时) ⇒ 10 分钟没完。
-  //
-  // 「分析出生地周围情况」在子平法里 = 出生地的地理环境(地形/山水/水土/气候寒暖燥湿),
-  // 用来判调候; 不是出生年代的经济社会统计。口径真源 = modules/bazi_items.js。
-  try {
-    const _bi = require('./bazi_items');
-    const _tc = _bi.getTurnContext(sessionId);
-    const _turnText = String(userInput || '');
-    const _itemTask = Boolean(_tc && _tc.itemTask) || _turnText.indexOf(_bi.ITEM_MARKER) >= 0;
-    const _v = _bi.inspectDispatchTasks(tasks, { turnText: _turnText, itemTask: _itemTask });
-    if (_v && _v.blocked) {
-      console.warn('[bazi-items] 拦下派活 (' + _v.why + '): ' + String(_v.task || '').slice(0, 80));
-      return {
-        name, ok: false,
-        content: 'DISPATCH_ITEM_SCOPE: 这一刀不该派 —— ' + _v.why + '。'
-          + '接下来该做的事: 用确定性盘面, 按题目八条逐条作答。'
-          + '「分析出生地周围情况」= 出生地的地理环境(地形/山水/水土/气候寒暖燥湿), 用来判调候; '
-          + '不是出生年代的经济社会统计(GDP/人均收入/平均工资/城镇化率/人口总数/统计公报), 不需要外网调研。',
-      };
-    }
-  } catch (_) { /* 闸门异常不阻断派活 */ }
   if (tasks.length === 1) {
     // 一件事该不该派活, 取决于**主 agent 自己能不能干** (见 _knifeNeedsToolMainLacks 的注释)。
     // 能干 ⇒ 拿并行机制干一件自己能干的活 = 多一轮往返, 拦下;

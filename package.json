@@ -19,8 +19,7 @@
     "start": "pnpm --filter @pangu/core start",
     "dev": "pnpm --filter @pangu/core dev",
     "selftest": "cd apps/core && node tests/tools_selftest.js",
-    "test": "cd apps/core && npm run test:chain",
-    "publish:oss": "node scripts/publish-open-source.js"
+    "test": "cd apps/core && npm run test:chain"
   },
   "engines": {
     "node": ">=22"

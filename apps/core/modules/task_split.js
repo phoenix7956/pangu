@@ -35,10 +35,12 @@ const ROLE_RULES = [
     agent: 'kun',
     // 动手的动词 —— 这些刀真的要写盘/跑命令
     kws: ['创建', '新建', '建立', '生成', '写入', '写一个', '写个', '编写', '搭建', '部署',
+      '做一个', '做个', '搞一个', '搞个', '开发', '实现', '跑通', '做项目', '写个程序',
       '安装', '配置', '修改', '改动', '重写', '重构', '优化', '修复', '修好', '改一下',
       '删掉', '删除', '移动', '重命名', '填充', '导出', '导入', '上传',
       'create', 'write', 'build', 'make', 'implement', 'generate', 'install', 'setup',
       'modify', 'refactor', 'fix', 'optimize', 'update', 'patch', 'delete', 'move',
+      'develop', 'ship', 'scaffold', 'run through', 'end to end',
       'rename', 'deploy', 'export', 'import'],
   },
   {

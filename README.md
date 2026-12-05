@@ -296,16 +296,14 @@ apps/core/
 
 ## 12. 怎么发布一版
 
-维护者用一条命令导出**干净的开源树**（已跟踪文件 + 显式排除清单 + 三项体检），
-并直接做成可 push 的仓：
+本仓**就是**发布物 —— 直接在 `main` 上提交、推送即可：
 
 ```bash
-node scripts/publish-open-source.js --publish --out /tmp/pangu-release
-cd /tmp/pangu-release && git push -u origin main
+git push origin main
 ```
 
-导出树是**全新 git 历史** ⇒ 开发期的历史（含任何曾经出现过的凭证）不会跟着走。
-体检不过（发现本机绝对路径 / 疑似真密钥 / 机器名路径）就**不导出**。
+发布前的体检由 CI 兜着（`apps/core/tests/open-source-hygiene-20261026.test.js`：
+本机绝对路径 / 疑似真密钥 / 许可证 / 仓库地址一致性）。体检不过，CI 就不让合。
 
 ## 13. License
 

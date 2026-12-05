@@ -29,41 +29,6 @@ const execSync = execCb;
 const { promisify } = require('util');
 const execFile = promisify(require('child_process').execFile);
 
-// ============================================================
-// 2026-10-28 第 129 批: 批命做题题的「绕路」闸门
-// ============================================================
-//
-// 现场 (2026-10-27 23:40, 会话 15567183): 老板发课件《排盘样例》图 +「做题，看清楚题目」。
-//   盘古把「分析出生地周围情况」读成了「1975 年四川/成都的社会经济统计」——
-//   发了一条 web_search, 又派了个子 agent 去查 1975 年职工平均工资/城镇化率/人口总数。
-//   子 agent 连着 6 次 web_fetch 超时(每次 30s), 整轮 4m49s 还在跑, 实际 10 分钟没结束。
-//
-// 为什么这道门必须落在**工具层**而不是只写在 prompt 里:
-//   prompt 里写「不许上网」是**注释**, 不是隔离 —— 模型照样发。
-//   项目铁律: 注释 ≠ 隔离, 要靠机制。
-//
-// 口径真源 = modules/bazi_items.js (唯一真源, 这里不另抄一份判据)。
-// 拦的是「这题根本不该查」; chart_verify_guard 拦的是「拿着盘还去重算」—— 两个门各管一件事。
-function _baziItemScopeGuard(toolName, ctx) {
-  try {
-    const _bi = require('../bazi_items');
-    const sessionId = ctx && ctx.context && ctx.context.sessionId;
-    const v = _bi.inspectToolCall(toolName, (ctx && ctx.params) || {}, { sessionId });
-    if (!v || !v.blocked) return null;
-    console.warn('[bazi-items] 拦下 ' + toolName + ': ' + v.why);
-    return {
-      ok: false,
-      blocked: true,
-      data: null,
-      error: { code: 'ITEM_SCOPE', message: v.why },
-      message: _bi.scopeMessage(),
-    };
-  } catch (_) {
-    // 闸门本身不许成为新的故障源 (跟 chart_verify_guard 同一条规矩)。
-    return null;
-  }
-}
-
 // ffmpeg 路径解析 — Pangu launchd 进程 PATH 不含 ~/.local/bin
 // 但 imageio-ffmpeg 装的 ffmpeg 在那里. 依次尝试: PATH → ~/.local/bin → /opt/homebrew/bin → /usr/local/bin
 const _FFMPEG_CANDIDATES = [
@@ -1516,9 +1481,6 @@ const TOOLS = {
   // 内部 computed field - 模型看不到, Pangu ORM 可注入 (路由建议 / hook 结果)
   // 借鉴来源: A §9.1 (BashTool.tsx:223-260 + toolExecution.ts:735-755)
   exec_command: async (ctx) => {
-    // 2026-10-28 第 129 批: 批命做题题不许拿外网调研绕路 (口径真源 modules/bazi_items.js)。
-    const _itemScopeGuard = _baziItemScopeGuard('exec_command', ctx);
-    if (_itemScopeGuard) return _itemScopeGuard;
     const params = _normalizeToolParams(ctx && ctx.params);
     const { cmd, command, timeout = 30000, _panguRoute, _panguHookRes } = params;
  // 借鉴 #1: defense-in-depth - 模型不能传 _panguRoute, strip 一次
@@ -1867,8 +1829,6 @@ const TOOLS = {
   // ---- 联网搜索(SearXNG + 国内 fallback)----
   web_search: async (ctx) => {
     // 2026-10-28 第 129 批: 同上 —— 批命做题题不许为「出生地周围情况」上网查时代统计。
-    const _itemScopeGuard = _baziItemScopeGuard('web_search', ctx);
-    if (_itemScopeGuard) return _itemScopeGuard;
     const { params = {} } = ctx;
     // 2026-10-09 (老板实测: "本轮网上检索未执行成功, 原因是未传搜索关键词 query"):
     // schema 告诉模型参数叫 q, 这里原来只读 query → 模型永远按 schema 传 q → 永远拿不到搜索词,
@@ -1896,8 +1856,6 @@ const TOOLS = {
 
   web_fetch: async (ctx) => {
     // 2026-10-28 第 129 批: 同上 (子 agent 那 6 次 30 秒超时就是从这儿烧掉的)。
-    const _itemScopeGuard = _baziItemScopeGuard('web_fetch', ctx);
-    if (_itemScopeGuard) return _itemScopeGuard;
     const { params = {} } = ctx;
     const { url, maxChars = 30000, extract = 'text' } = params;
     if (!url) return { ok: false, error: { code: 'NO_URL', message: '未提供url参数' } };

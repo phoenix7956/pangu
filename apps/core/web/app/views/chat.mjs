@@ -31,18 +31,13 @@ const SESSION_KEY = 'pangu:chat:session:v1';
 
 // 第 153 批: 开局入口 = **最简单的问题**, 不是功能名。
 // 老板: 「最开始的几个, 应该是最简单的问题, 介绍自己, 能干什么,
-// 巡检这台机器, 这还差不多」。功能页 (排盘/起卦) 从侧栏进,
+// 巡检这台机器, 这还差不多」。功能页 (六十四卦等) 从侧栏进,
 // 不用在中间堆 —— 中间只放「问得出口的话」。
 // 照搬样稿 2.0 viewHome 的三张功能卡 (老板 11-04)。文案/示例句原样来自 redesign-sample。
 const SUGG_CARDS = [
-  { ico: '☰', label: '八字排盘', desc: '四柱五行、大运流年、神煞喜忌, 一盘尽览', ph: '例如: 帮我排一下 1991年11月23日 20:23 生于江苏盐城的八字…' },
+  { ico: '☰', label: '六十四卦', desc: '卦辞全文、按五行筛 —— 想问走向, 先取一卦', ph: '帮我起一卦看看眼下的走向' },
+  { ico: '◈', label: '自动化', desc: '长任务交出去 —— 跑批、定时巡检、收口复盘', ph: '帮我把这批东西跑一遍, 完了把结果给我' },
   { ico: '✦', label: '问一件事', desc: '工作、合作、行止 —— 直接说, 不用选工具', ph: '帮我问一件事: ' },
-];
-
-const WELCOME_SUGGESTIONS = [
-  { label: '介绍一下你自己', icon: 'bot', desc: '盘古是什么、能替你做什么' },
-  { label: '你现在能干什么', icon: 'list', desc: '排盘、起卦、巡检、查资料, 一屏列全' },
-  { label: '这台机器怎么样', icon: 'gauge', desc: '节点、模型、工具链, 实时扫一遍' },
 ];
 
 // ── 工具函数 ──────────────────────────────────────────────────────
@@ -856,7 +851,7 @@ export async function render(root) {
   /**
    * 首屏 —— 对齐样稿 2.0 viewHome (老板拍板「都按照 2.0」):
    *   ① 居中 hero: 活爻柱 (盘古签名图形, 逐爻呼吸) + 大字「推演从一言始」
-   *      + 副题「说一件事 —— 起卦、排盘、问策, 盘古自会寻路」;
+   *      + 副题「说一件事 —— 起卦、问策, 盘古自会寻路」;
    *   ② 入口「交给我干」三行 (最简单的问题), 走全站统一清单行;
    *   ③ 「这台机器」读数条收成主栏下面的一条宽带 (版本/模式/模型/工具/已运行);
    *   ④ 输入框是底部 composer 的主角, 中间不再放第二个。
@@ -890,7 +885,7 @@ export async function render(root) {
     heroHex.appendChild(hxR);
     hero.appendChild(heroHex);
     hero.appendChild(el('h1', {}, '推演从一言始'));
-    hero.appendChild(el('p', {}, '说一件事 —— 起卦、排盘、问策, 盘古自会寻路'));
+    hero.appendChild(el('p', {}, '说一件事 —— 起卦、问策, 盘古自会寻路'));
     main.appendChild(hero);
 
     // ── composer: hero 正下方的内联输入框 (样稿画在中间, 不吸底) ──
@@ -975,7 +970,7 @@ export async function render(root) {
     if (box._openWord) {
       box._openWord.querySelector('span').textContent = busy
         ? ('推演中 · ' + (state.activeProgress || '将灵在跑'))
-        : '说一件事 —— 起卦、排盘、问策, 盘古自会寻路';
+        : '说一件事 —— 起卦、问策, 盘古自会寻路';
     }
   }
 
@@ -2075,7 +2070,7 @@ export async function render(root) {
             if (typeof m.content === 'string' && /^\[上文-仅供你参考/.test(m.content.trim())) return false;
             return true;
           }).map((m) => {
-            // user 消息落盘时 content 是**注入块拼过的版本** (卦块/排盘事实/纪律块),
+            // user 消息落盘时 content 是**注入块拼过的版本** (卦块/纪律块),
             //   `raw` 才是主人原话 —— 显示用原话, 不显示注入块。
             if (m.role === 'user' && m.raw) return { ...m, content: m.raw };
             return m;

@@ -318,7 +318,7 @@ try {
     let parts = [];
     // 1. 64i 真源 (仓库内, 每次启动读目录树 + 关键数据摘要)
     try {
-      const hex = require('./64i/hexagrams');
+      const hex = require('../64i/hexagrams');
       const list = hex.HEXAGRAMS || hex;
       const sample = list.slice(0, 3).map(h => h.name + '(' + h.nature + ')').join('/');
       parts.push('[本体 64i 真源 — 你有这些数据, 消化/整理/对比 64 卦任务先查这里, 不许从 extracted/ 或记忆推算]\n' +
@@ -328,8 +328,8 @@ try {
     } catch (_) {}
     // 1b. 位运算推理内核 (64卦二进制 → 确定性决策, 2026-11-24 老板拍)
     try {
-      const inf = require('./64i/gua_inference');
-      const enc = require('./64i/gua_encoding');
+      const inf = require('../64i/gua_inference');
+      const enc = require('../64i/gua_encoding');
       parts.push('[本体 64i 推理内核 — 64卦=2^6完备态, 384爻=状态转移, 位运算驱动决策]\n' +
         '  64i/gua_inference.js: infer(binary, 动爻位) → 5卦位串(本/之/互/综/错) + 确定性决策(进/守/固/争/避)\n' +
         '  64i/gua_encoding.js: 万物→64态 编码 (时间/数字/物象/方位 四法)\n' +

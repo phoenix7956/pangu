@@ -811,7 +811,7 @@ const DIGEST_FEED = Object.freeze({
     feeds: [],
     status: '已在核',
     upstreamAuthority: 'zhougui_shangjing(《周易》原文) + hexagrams.js',
-    note: '梅花起卦的卦象/爻辞/变卦部分在 hexagrams.js(出处已核); '
+    note: '梅花易数的卦象/爻辞/变卦部分在 hexagrams.js(出处已核); '
       + '起卦的随机数/时间起卦法在 modules/gua_engine.js, 不在 64i 公理层。',
   },
   'output_files/易经消化_第五课梅花易数课件_第2轮.md': {

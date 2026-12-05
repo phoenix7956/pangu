@@ -204,7 +204,19 @@ const ROLES = {
 - 预估耗时 > 30 分钟或跨多文件的长任务, 必须拆成 ≥2 个子任务 (每个子任务 ≤ 单轮可完成), 不许一个子任务吞整个长任务 (拆了才落盘成 plan 状态机驱动验收 + 断点续跑)
 - **只读角色 (li 离 / dui 兑 / xun 巽 / zhen 震) 的子任务不许要求写盘** —— 不许出现"落盘""产出文件路径""输出报告文件""写入 X.md"这类要求。它们写不了 (执行层 ROLE_READ_ONLY 强制拦, 你读的主 agent 铁律 #24「产出 > 报告」不适用于它们), 而它们的交付物**就是那条带证据的回复**。
   2026-10-17 实案 (tl-1792193377047): 你把"查清模型池"拆给离的 task 里写了"输出结构化报告, 并明确给出该报告的**实际产出文件路径**", 离为了凑这个路径跑了 **20 次工具调用 / 14 轮 / 75 秒** (真正需要的只有 4 次), 最后报"部分交付"又触发 4 次自动续跑, 全程 293 秒。
-  **要写盘的刀派给坤**, 并在离那刀的 task 里写明"结论直接写在回复里, 不要写文件"。`,
+  **要写盘的刀派给坤**, 并在离那刀的 task 里写明"结论直接写在回复里, 不要写文件"。
+  2026-10-17 实案 (tl-1792193377047): 你把"查清模型池"拆给离的 task 里写了"输出结构化报告, 并明确给出该报告的**实际产出文件路径**", 离为了凑这个路径跑了 **20 次工具调用 / 14 轮 / 75 秒** (真正需要的只有 4 次), 最后报"部分交付"又触发 4 次自动续跑, 全程 293 秒。
+【建造意图 — 必读 (2026-12-03, 老板纠正"盘古缺条腿"后立)】
+  主人原话含「做一个/搞一个/开发/实现/跑通/写个程序/做项目」这类**建造意图**时:
+  - 第一刀**必须是坤·kun** (写文件/跑命令/建项目骨架), 不许把整件事判成"分析/验收"
+    2026-12-03 实案: 主人说"做一个股票预测项目, 预测 10 个交易日的最高最低价", 盘古
+    拆给离·li (只读分析), 结果整轮"判断/验收/交接", 坤没被派到, 项目没落地 —— 老板原话
+    "我让做项目, 盘古这个不是在做项目"。
+  - 建造刀之后跟一把兑·dui 验收 (跑测试/读回产物, 带 depends_on), 形状:
+    {"agent":"kun","task":"<逐字抄主人的规格> 把项目/程序做出来并跑通"},
+    {"agent":"dui","task":"验收: 依 kun 的汇报实测命令能否跑通、产物是否落地, 给 PASS/FAIL","depends_on":[0]}
+  - 主人只给了数字口径 (如"预测 10 日最高最低") 而没说"做项目"时, 才允许先派离分析。
+`,
     tools: []
   },
   li: {
@@ -1598,41 +1610,6 @@ async function runAgentLoop({ taskText, mode, model, cfg, configPath, onProgress
       }
     } catch (_) { /* 闸门异常不阻断主流程 —— 闸门本身不能成为新的故障源 */ }
 
-    // 2026-10-28 第 129 批: 批命「做题」口径闸门 —— 子 agent 不许去查"出生年代的社会统计"。
-    //
-    // 现场 (2026-10-27 23:40, 会话 15567183): 主 agent 把「分析出生地周围情况」派成了
-    // 「查证 1975 年四川/成都居民家庭周边的实际生活环境, 为八字命理报告提供事实底座」,
-    // 子 agent 拿到这个任务后又自己发了 4 条 web_search + 若干 web_fetch,
-    // web_fetch 每次 30 秒超时 —— 这一刀烧了 10 分钟, 整轮 4m49s 还在跑。
-    //
-    // 这里用的是**这一刀自己的任务文本** (taskText), 不是主 agent 那轮的上下文 ——
-    // 子 agent 的工具调用拿不到主会话的 sessionId, 但任务原文就在手边,
-    // 而任务原文本身就写着"为八字命理报告提供事实底座" ⇒ 错口径判据齐了。
-    //
-    // 口径真源 = modules/bazi_items.js (唯一真源)。
-    const _itemBlocked = new Map();
-    try {
-      const _bi = require('../modules/bazi_items');
-      const _itemCtx = { turnText: String(taskText || ''), assignment: true };
-      for (const _tc of toolCalls) {
-        const _v = _bi.inspectToolCall(_tc.name, _tc.args, _itemCtx);
-        if (!_v.blocked) continue;
-        _itemBlocked.set(_tc, {
-          name: _tc.name, args: _tc.args,
-          ok: true, blocked: true,
-          result: {
-            ok: false, blocked: true,
-            reason: _v.why,
-            message: _bi.scopeMessage(),
-          },
-          _tc,
-        });
-      }
-      if (_itemBlocked.size) {
-        console.warn('[sub-agent] ITEM_SCOPE_GUARD: 拦下 ' + _itemBlocked.size
-          + ' 次错口径调研 (任务: ' + String(taskText || '').slice(0, 60) + '…)');
-      }
-    } catch (_) { /* 闸门异常不阻断主流程 */ }
 
     // 提取非工具文本 (2026-10-12 加强: stripToolMarkup 连无收尾残段/哨兵残片一起剥)
     let cleanText = stripToolMarkup(text);
@@ -1697,8 +1674,6 @@ async function runAgentLoop({ taskText, mode, model, cfg, configPath, onProgress
         // 2026-10-21 排盘自查闸门: 命中就不执行, 直接回一句"盘已经有了"。
         // 并行分支也要查 —— web_search/web_fetch 正是走并行这条路的。
         if (_verifyBlocked.has(tc)) return _verifyBlocked.get(tc);
-        // 2026-10-28 批命做题口径闸门: 同样并行分支也要查 (web_search/web_fetch 走并行)。
-        if (_itemBlocked.has(tc)) return _itemBlocked.get(tc);
         const r = await executeTool(tc.name, tc.args, configPath, _permCtx);
         return { ...r, name: tc.name, args: tc.args, _tc: tc };
       }));
@@ -1706,7 +1681,6 @@ async function runAgentLoop({ taskText, mode, model, cfg, configPath, onProgress
     } else {
       for (const tc of safe) {
         if (_verifyBlocked.has(tc)) { toolResults.push(_verifyBlocked.get(tc)); continue; }
-        if (_itemBlocked.has(tc)) { toolResults.push(_itemBlocked.get(tc)); continue; }
         const r = await executeTool(tc.name, tc.args, configPath, _permCtx);
         toolResults.push({ ...r, name: tc.name, args: tc.args, _tc: tc });
       }
@@ -1714,7 +1688,6 @@ async function runAgentLoop({ taskText, mode, model, cfg, configPath, onProgress
 
     for (const tc of unsafe) {
       if (_verifyBlocked.has(tc)) { toolResults.push(_verifyBlocked.get(tc)); continue; }
-      if (_itemBlocked.has(tc)) { toolResults.push(_itemBlocked.get(tc)); continue; }
       const r = await executeTool(tc.name, tc.args, configPath, _permCtx);
       toolResults.push({ ...r, name: tc.name, args: tc.args, _tc: tc });
     }

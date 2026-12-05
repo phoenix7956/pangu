@@ -59,13 +59,10 @@ apps/core/node_modules/
 /specs/
 
 # ---- OpenClaw 桌面工作台外壳(本机 OpenClaw agent 的运行时目录) ----------
-#   根目录的 AGENTS.md / SOUL.md / IDENTITY.md / USER.md 是 OpenClaw 的
-#   agent-workspace 模板, **不是盘古的运行时文件** ——
+#   导出树里**没有** OpenClaw: 根 AGENTS.md 是发布脚本生成的**项目指南**
+#   (目录结构 / 怎么跑 / 铁律) ⇒ 发布出去, 不忽略。
 #   盘古运行时读的是 apps/core/meta/AGENTS.md。
-#   skills/ 是本机 OpenClaw 的 skill 安装目录(含与盘古无关的第三方 skill)。
-#   .archive/ 是本机归档。
-#   ⇒ 本地保留(删了会毁掉本机 OpenClaw agent 的行为), 但**不入开源树**。
-/AGENTS.md
+#   SOUL/IDENTITY/USER/BOOTSTRAP/MEMORY/skills/.archive 在导出树里本就不存在。
 /SOUL.md
 /IDENTITY.md
 /USER.md

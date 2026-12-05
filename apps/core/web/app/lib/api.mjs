@@ -190,7 +190,7 @@ export const api = {
   toolSchema: (name) => call('GET', 'api/tools/schema/' + q(name)),
   toolTest: (name, params) => call('POST', 'api/tools/test', { name, params: params || {} }),
 
-  // ── 兼容对话端点 (第 119 批: 八字排盘的分项解读用它) ──────────
+  // ── 兼容对话端点 (非流式: 一次请求一次答复) ──────────
   // 非流式: 一次请求一次答复。默认超时给到 150s —— 后端自己也有 timeout_ms,
   // 客户端的 AbortController 比它短的话, 会先被前端掐掉。
   chat: (body, opts) => call('POST', 'api/chat', body, { timeoutMs: 150000, ...(opts || {}) }),
