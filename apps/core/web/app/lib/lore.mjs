@@ -5,7 +5,7 @@
 
 export const PAN_LORE = {
   brand: '盘古',
-  subtitle: '64 卦 · 384 爻 · 易学推演',
+  subtitle: '64 卦 · 384 爻',
   motto: '开天辟地，万物皆可为用',
 
   rooms: {
