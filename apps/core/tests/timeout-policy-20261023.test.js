@@ -33,6 +33,13 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
+const os = require('node:os');
+
+// 2026-12-19: 这个文件会拿 probe-local 去探 context → 写 models-registry。
+// 链里 PANGU_REGISTRY_PATH 是共享的沙箱文件; 把 probe-local 留在里面 →
+// 桌上的 G102f「生产模型缓存里没有测试残留」就会红。
+// 本文件用自己的一次性 registry, 不污染链里其它测试。
+process.env.PANGU_REGISTRY_PATH = path.join(os.tmpdir(), 'pangu-registry-timeout-policy-' + process.pid + '.json');
 
 const CORE = path.join(__dirname, '..');
 const TP = require(path.join(CORE, 'modules', 'timeout_policy.js'));

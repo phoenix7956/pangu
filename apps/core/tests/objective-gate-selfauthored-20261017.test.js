@@ -174,9 +174,10 @@ test('接线: objective_incomplete 这道门必须走 _objectiveGateOpen, 不许
 });
 
 test('接线: _tryAutoResume 内的调用不许带 invocationStartedAt (总闸门语义必须保持原样)', () => {
+  // 拆分第22刀: _tryAutoResume 体 (含 _objectiveWorkRemaining(_sessionId) 那次调用) 搬进 j2_auto_resume.js。
   const SRC = fs.readFileSync(
-    pathmod.join(__dirname, '..', 'modules', 'j2_agent_loop.js'), 'utf8');
-  const iTry = SRC.indexOf('const _tryAutoResume');
+    pathmod.join(__dirname, '..', 'modules', 'j2_auto_resume.js'), 'utf8');
+  const iTry = SRC.indexOf('createAutoResume');
   const iObj = SRC.indexOf('_objectiveWorkRemaining(_sessionId', iTry);
   assert.ok(iTry > 0 && iObj > iTry, '_tryAutoResume 里必须有这次调用');
   const callLine = SRC.slice(SRC.lastIndexOf('\n', iObj) + 1, SRC.indexOf('\n', iObj));

@@ -1403,6 +1403,8 @@ function _inferDependsOn(subTasks, sequentialPlan) {
   const list = Array.isArray(subTasks) ? subTasks : [];
   let inferred = 0;
   const undeclared = [];
+  // 2026-12-17: 记录被过滤掉的非法依赖 (自依赖 d===i / 前向 d>i), 让调用方不再静默。
+  const illegal = [];
   list.forEach((t, i) => {
     if (!t || typeof t !== 'object') return;
     const isAggregator = _VERIFIER_CODES.has(_depTok(t.agent));
@@ -1410,6 +1412,10 @@ function _inferDependsOn(subTasks, sequentialPlan) {
     // ── 1. 显式 depends_on = 唯一权威 ────────────────────────────────────────
     if (Array.isArray(t.depends_on)) {
       const explicit = t.depends_on.filter((d) => Number.isInteger(d) && d >= 0 && d < i);
+      // 自依赖/前向依赖被过滤掉, 不再静默 — 记入 illegal, 调用方 warn。
+      for (const dd of t.depends_on.filter((d) => Number.isInteger(d) && (d === i || d > i))) {
+        illegal.push({ i, agent: t.agent, dep: dd, why: dd === i ? 'self_dep' : 'forward_dep' });
+      }
       // 链式伪依赖 (2026-10-16 现场 lt2-1792136693166): planner 把三份互不相干的
       // 文件分析填成 刀1→刀2([0])→刀3([0,1])→刀4([0,1,2]) 的串行链, 并发直接归零。
       // 动机很朴素: 提示词里的例子就是 depends_on:[0,1,2], 它把"综合任务该依赖全部"
@@ -1425,7 +1431,7 @@ function _inferDependsOn(subTasks, sequentialPlan) {
       //      (现场 T8: 用户明说依次, planner 填的链是真顺序, 剥了就跑反了。)
       const isChain = i > 0 && explicit.length === i && explicit.every((d, k) => d === k);
       if (isChain && !isAggregator && !sequentialPlan) {
-        delete t.depends_on;                    // 剥掉: 这一刀本该独立
+        delete t.depends_on;                    // 剥掉: 这一刀本该独立 (被剥的非法依赖已在上面记入 illegal)
       } else {
         t.depends_on = [...new Set(explicit)].sort((a, b) => a - b);
         // 兑/乾 显式声明"我不依赖任何东西"是可的 (orchestrator 的 pre_check 就是),
@@ -1462,7 +1468,7 @@ function _inferDependsOn(subTasks, sequentialPlan) {
     // 认不出依赖就不是独立, 但**盘古猜不出来就不该假装知道**。缺声明记进 undeclared,
     // 由调用方报出来 —— 宁可让人看见"这份拆解没声明依赖", 也不要盘古替模型编一个。
   });
-  return { inferred, undeclared };
+  return { inferred, undeclared, illegal };
 }
 
   // 2026-10-13 (objw-live-1791858904 现场): 父会话落盘只有 8 条注入 system + 1 user +
@@ -2834,7 +2840,7 @@ mainModel: model,  // 跟随本次运行主模型 (切换后不落后)
     try { _detPlan = require('./task_split').splitTask(userInput); } catch (_) {}
     if (_detPlan && _detPlan.subTasks.length >= 2) {
       plan = _detPlan;
-      console.warn('[dispatcher] planner 失败 (' + e.message + ') → 确定性拆分接管, '
+      console.warn('[dispatcher] planner 失败 (' + e.message + ') STACK=' + (e.stack||'').replace(/\n/g,' | ') + ' → 确定性拆分接管, '
         + plan.subTasks.length + ' 刀: ' + plan.subTasks.map(s => s.agent).join(' → '));
     } else {
       return j2AgentLoop._runAgentLoopLegacyStream(messages, model, req, res, opts);
@@ -2909,6 +2915,15 @@ mainModel: model,  // 跟随本次运行主模型 (切换后不落后)
         + (d.why === 'aggregator_declared_empty' ? ' 收口刀却声明无依赖' : '')).join(', ')
       + ' —— 这些刀按独立并发处理。兑/乾 已自动排在前置之后, 其余刀若本该串行, '
       + '请让 planner 补 depends_on (提示词里已写死这是必填字段)。');
+  }
+  // 2026-12-17: 非法依赖被 _inferDependsOn 过滤掉, 不再静默 — 报出点名哪几刀被剥。
+  if (_depResult.illegal && _depResult.illegal.length) {
+    console.warn('[dispatcher] ⚠️ 过滤了 ' + _depResult.illegal.length
+      + ' 条非法 depends_on (自依赖/前向依赖): '
+      + _depResult.illegal.map((d) => '刀' + (d.i + 1) + '(' + d.agent + ')'
+        + (d.why === 'self_dep' ? ' 依赖自己' : ' 依赖后序刀' + (d.dep + 1)))
+      .join(', ')
+      + ' —— 这些刀已降级为独立任务, 原环/自依赖被丢弃。若本意是串行, 请让 planner 补合法的 depends_on。');
   }
   safeResWrite(res, 'plan', { plan: subTasks });
   // 2026-09-16 一期③ 拆解状态机: planner 拆出的子任务强制结构化落盘成 plan_state —

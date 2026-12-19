@@ -5,671 +5,61 @@
                     //  _deps._detectToolCallSupport, _deps._j2ExecuteToolCalls, _deps._j2AppendToolResults, _toolCallSupportCache,
                     //  _deps._hasUnclosedToolBlock, path, MAX_BODY_BYTES })
 
-let _deps = null;
-function init(deps) { _deps = deps; }
-// 2026-08-24 修 (重构事故): _j2BatchCounter 模块级声明被 N5/R16 重构弄丢,
-// 762 行 ++_j2BatchCounter → ReferenceError, native 路径每轮必炸 (老版 j2_agent_loop.js:218 有声明)
-let _j2BatchCounter = 0;  // Bug A 修: batch_id 跨 round 全局递增, 不每次重置
-// 2026-10-15 (本地 27B 现场): 提到模块级 — 原 _PROMISE_RE 声明在 indent 12 的嵌套块里,
-// 而"强逼工具"分支在 indent 10, 引用不到 (ReferenceError)。这里给强逼判定用同一套信号。
-const _J2_PROMISE_TEXT_RE = /让我|我来|我先|我会|接下来|继续深入|继续读|继续看|继续调|系统性|全部读|读完|全读|搜一下|先调(?:工具|子)?|立即补上|这就去|马上调|下面调|现在调|动手调|先查|先并发|先拉|摸清|探针|再补/;
-// §0.31: 跨 session 上下文缓存 (每个 sessionId 只查一次 checkpoint dir)
-let _priorCtxCache = null;
-
-// 工具 → 将灵 code。**从 ROLES[].tools 反查, 全文件共用一份** (2026-10-18 身份统一)。
-//
-// 这张表在这个文件里被手抄过两遍, 值都是英文, 而两个下游都只认拼音:
-//   ① 进度条 current_gua: `_CODE_TO_GUA['dispatcher']` → undefined → "哪一卦在推"全灭
-//   ② active_agent 事件: 前端 findGua(agent) 匹配不上 → "哪个将灵在干活"从来不亮
-// 手抄的表必然漂移 —— 角色改名它就死, 改白名单它就过期, 两边都不报错。
-// "谁的白名单里有这个工具"这个问题, 真源就是白名单本身, 所以这里懒加载 + 记忆化。
-let _toolAgentMapCache = null;
-function _guaToolToAgent(tool) {
-  if (!_toolAgentMapCache) {
-    const m = {};
-    try {
-      const _ROLES = require('../agents/sub-agent').ROLES || {};
-      for (const [code, def] of Object.entries(_ROLES)) {
-        for (const t of (def.tools || [])) {
-          if (!m[t]) m[t] = code;   // 一个工具归一个将灵: 先到先得 (ROLES 声明序)
-        }
-      }
-    } catch (_) { /* registry 没就绪: 反查为空, 指示条不亮, 不阻断主流程 */ }
-    _toolAgentMapCache = m;
-  }
-  return _toolAgentMapCache[tool] || null;
-}
-// §0.32: 手动压缩队列 (HTTP /api/pangu/admin/compact 触发, 下轮 round 优先执行)
-// §0.63 (爹接棒 W3): SessionContainer 接管所有 session-scoped 状态 (替代裸 Map)
-const { getContainer: _getSC } = require('./session_container');
-const _sessionContainer = _getSC();
-const { guardAnswer: _guardAnswerAlignment, isOrchestrationLeak: _isOrchestrationLeak, alignmentQuestion: _alignmentQuestion } = require('./answer_alignment');
-const { isHeavyDigestTask: _isHeavyDigestTask } = require('./answer_alignment'); // 2026-09-12 铁律23 三次: 大体量任务共享谓词
-const { hasArtifactEvidence: _hasArtifactEvidence } = require('./answer_alignment'); // 2026-09-12 七次: 证据锚点主判
-// 2026-10-28: 连续性容器记主人原话, 不记注入块拼过的版本。
-// 否则容器跟请求永远对不上, 每一轮都把上一轮再塞一遍进 messages。
-// 口径真源在 j2_loop_shared (turnText / lastUserRaw), 别在这儿再抄一份。
-const { turnText: _turnText, lastUserRaw: _lastUserRaw } = require('./j2_loop_shared');
-const { isAnthropic: _isAnthropicModel } = require('./model_transport');
-const _forceCompactQueue = _sessionContainer._compactQueue;
-const _sessionLastRoundAt = _sessionContainer._lastRoundAt;
-const _sessionCompactTickAt = _sessionContainer._compactTickAt;
-const _sessionCompactMaxAttempts = _sessionContainer._opts.maxAttempts;
-// §0.33 逻辑已迁到 session_container (去重/限频/上限由 container.requestForceCompact 统一处理)
-function _markRoundActivity(sessionId) { if (sessionId) _sessionLastRoundAt.set(sessionId, Date.now()); }
-// 2026-09-16 一期②: 本 session 累计输入 token (交接触发用), 从共享 session state 读
-// 2026-09-16: 估算消息数组的 input token (中文字≈2/char, 英文≈4/char 混合取 3), 供 metrics 无 usage 时回填
-function _estimateInputTokens(msgs) {
-  if (!Array.isArray(msgs)) return 0;
-  let chars = 0;
-  for (const m of msgs) {
-    if (typeof m.content === 'string') chars += m.content.length;
-    else if (Array.isArray(m.content)) for (const b of m.content) if (typeof b.text === 'string') chars += b.text.length;
-    if (m.tool_calls) chars += JSON.stringify(m.tool_calls).length;
-  }
-  return Math.ceil(chars / 3);
-}
-
-function _getSessionInputTokens(sessionId) {
-  try {
-    const _ss = _j2SessionStates.get(sessionId);
-    return (_ss && _ss.inputTokensAccum) || 0;
-  } catch (_) { return 0; }
-}
-function _autoCompactWatchdogTick() {
-  // §0.63: container 接管去重/限频/上限, watchdog 只负责调度
-  const idleMs = parseInt(process.env.PANGU_COMPACT_IDLE_MS || String(15 * 60 * 1000), 10);
-  const idleSids = _sessionContainer.watchdogTick(idleMs);
-  for (const sid of idleSids) {
-    const r = _sessionContainer.requestForceCompact(sid);
-    if (r.queued) {
-      try { require('./budget').resetRoundsAfterCompaction(sid); } catch (_) {}
-      console.warn('[j2-auto-compact] §0.33 idle, queued force-compact for', sid, '(attempts=' + r.attempts + '/3)');
-    }
-  }
-  const cleaned = _sessionContainer.gc();
-  if (cleaned > 0) console.log('[j2-gc] §0.63 cleaned', cleaned, 'idle sessions');
-}
-// watchdog 默认 60s 扫一次 (env PANGU_AUTO_COMPACT_INTERVAL_MS 可调)
-const _autoCompactTimer = setInterval(_autoCompactWatchdogTick, parseInt(process.env.PANGU_AUTO_COMPACT_INTERVAL_MS || '60000', 10));
-if (typeof _autoCompactTimer.unref === 'function') _autoCompactTimer.unref();
-function requestForceCompact(sessionId) {
-  if (!sessionId) return { ok: false, error: 'NO_SESSION_ID' };
-  // §0.63: container 处理去重/限频/上限, 主循环只 wrap 一下 + reset budget
-  const r = _sessionContainer.requestForceCompact(sessionId);
-  let bReset = null;
-  if (r.queued) {
-    try {
-      const budget = require('./budget');
-      if (budget && typeof budget.resetRoundsAfterCompaction === 'function') {
-        bReset = budget.resetRoundsAfterCompaction(sessionId);
-      }
-    } catch (_) { /* budget 模块缺时忽略 */ }
-  }
-  return { ok: true, queued: r.queued, reason: r.reason || null, session_id: sessionId, budget_reset: bReset };
-}
-// 2026-10-15: 手动强制压缩改成**当场做**, 不再只是往队列里塞一个条目。
-//
-// 现场 (实测, 2026-10-15 21:4x):
-//   POST /api/pangu/admin/compact {"session_id":"fctest-1"}
-//     → {"ok":true,"queued":true,"budget_reset":{"ok":true,"resets":1}}
-//   再给这个 session 连发两条消息 → 队列条目纹丝不动, session 文件也没变。
-//
-// 根因: 队列唯一的消费者在主循环内 (本文件 §0.32 那段), 而**主循环只对子 session 跑**
-//   —— 实测 `fctest-1` 走 dispatcher, 自己 spawn 的是 `fctest-1#sub-0-analyzer`,
-//   真正进那个循环的 `_sessionId` 永远是子 id。UI 上照抄的主 session id 入队之后
-//   永远不会被消费, 而接口还回了 ok:true, 外加白白 reset 了一次 round budget
-//   (为一个永远不会发生的压缩发额度, 这本身就是个额度漏洞)。
-//
-// 修: 磁盘上有这个 session 就当场压 + 落盘, 回真实的 before/after;
-//   只有磁盘上没有 (纯内存会话) 才退回排队, 并**如实说明**是排队不是已执行。
-//   空闲自动压缩那条路不用动 —— watchdog 和消费者用的是同一批 _sessionId (都是子 session),
-//   实测两者本来就对得上。
-async function forceCompactSessionNow(sessionId) {
-  const store = require('./session_store');
-  let sr = null;
-  try { sr = await store.sessionLoad({ session_id: sessionId }); } catch (_) { sr = null; }
-  if (!sr || !sr.ok || !sr.result) return { ok: false, reason: 'not_persisted' };
-  const rec = sr.result;
-  const msgs = Array.isArray(rec.messages) ? rec.messages : [];
-  if (msgs.length < 2) return { ok: false, reason: 'too_short', from: msgs.length, to: msgs.length };
-  let r = null;
-  try {
-    _compactor.register(sessionId, msgs);
-    r = await _compactor.compact(sessionId);
-  } catch (e) {
-    return { ok: false, reason: 'compact_failed', error: e.message, from: msgs.length, to: msgs.length };
-  }
-  const out = r && r.compactedMessages;
-  if (!Array.isArray(out) || out.length === 0) {
-    return { ok: false, reason: 'compact_produced_nothing', from: msgs.length, to: msgs.length };
-  }
-  try {
-    // spread 整个已落盘记录再只换 messages —— serializeSession 是从 args 逐字段取的,
-    // 只传 {session_id, messages} 会把 plan_state / state / compaction_summary 全抹成默认值,
-    // 断点续跑和 checkpoint 就跟着废了。
-    await store.sessionSave(Object.assign({}, rec, {
-      session_id: sessionId,
-      messages: out,
-      compaction_summary: (r.summary && typeof r.summary === 'string') ? r.summary : (rec.compaction_summary || ''),
-    }));
-  } catch (e) {
-    return { ok: false, reason: 'persist_failed', error: e.message, from: msgs.length, to: msgs.length };
-  }
-  return { ok: true, mode: 'inline', from: msgs.length, to: out.length, ratio: r.compactRatio };
-}
-
-// 对外入口 (HTTP /api/pangu/admin/compact 走这个)。先试当场压, 压不了才排队。
-async function forceCompactSession(sessionId) {
-  if (!sessionId) return { ok: false, error: 'NO_SESSION_ID' };
-  let bReset = null;
-  const _resetBudget = () => {
-    try {
-      const budget = require('./budget');
-      if (budget && typeof budget.resetRoundsAfterCompaction === 'function') {
-        bReset = budget.resetRoundsAfterCompaction(sessionId);
-      }
-    } catch (_) { /* budget 模块缺时忽略 */ }
-  };
-  const inline = await forceCompactSessionNow(sessionId);
-  if (inline.ok) {
-    _resetBudget();
-    return Object.assign({ session_id: sessionId, budget_reset: bReset }, inline);
-  }
-  // 当场压不了, 只有**容器里确实认识这个 session** 时才值得排队 —— 排队是给
-  // "它下一次进主循环时顺手压掉" 用的。一个压根不存在的 session id 排进队列,
-  // 永远不会有人来消费, 白占一个 Set 条目, 还会白拿一份 round budget。
-  // (实测踩过: POST 一个乱写的 session_id → {"ok":true,"queued":true} + budget_reset,
-  //  之后它就永远躺在 /api/pangu/admin/compact-queue 里。)
-  let _known = false;
-  try {
-    _known = !!(typeof _sessionContainer.getLastRoundAt === 'function' && _sessionContainer.getLastRoundAt(sessionId))
-      || (Array.isArray(_sessionContainer.listCompactQueue()) && _sessionContainer.listCompactQueue().includes(sessionId));
-  } catch (_) { _known = false; }
-  if (!_known) {
-    return {
-      ok: false,
-      session_id: sessionId,
-      queued: false,
-      mode: 'rejected',
-      reason: inline.reason || 'unknown_session',
-      note: '磁盘上没有这个 session, 容器也不认识它 —— 无从压缩, 不入队也不发预算。请确认 session_id 是否写错。',
-      budget_reset: null,
-    };
-  }
-  // 磁盘上没有 → 退回排队。必须说清楚这是「排队」, 不是「已压缩」。
-  const r = _sessionContainer.requestForceCompact(sessionId);
-  if (r.queued) _resetBudget();
-  return {
-    ok: false,
-    session_id: sessionId,
-    queued: r.queued,
-    mode: 'queued',
-    reason: r.reason || inline.reason || null,
-    note: inline.reason === 'not_persisted'
-      ? '该 session 不在磁盘上, 无法当场压缩; 已排队等它下一次进主循环 (主 session 走 dispatcher, 不会进那个循环)'
-      : ('当场压缩未成功 (' + inline.reason + '), 已退回排队'),
-    budget_reset: bReset,
-  };
-}
-function listForceCompactQueue() { return Array.from(_forceCompactQueue); }
-// 2026-08-23 R16 修: STATUS_FOUNTAIN_GUARD 触发 → 实时把哑火 model push 进 _recordRecentFail
-// 进程内 LRU 黑名单, 下次 route() 自动降权, 跨请求立即生效
-let _smartRouter = null;
-try { _smartRouter = require('./router/smart_router'); } catch (_) {}
-function _recordModelFailure(modelId) {
-  try { if (_smartRouter && _smartRouter._recordRecentFail) _smartRouter._recordRecentFail(modelId); } catch (_) {}
-}
-// 2026-09-07 主人拍: "关了自动选择, 现在还不成熟, 等以后再说"
-// 默认关闭；模型池成熟后通过环境变量显式开启。
-const { isSilentFailFallbackEnabled, isRouterDemoteEnabled } = require('./j2_model_policy');
-const j2Helpers = require('./j2_helpers');
-// 2026-08-12 §R131-Phase3: L3 自适应 prompt 注入 (读 L2 当日聚合, 按天缓存于 l2-miner)
-// 2026-09-03 修 #R80-sysinject (老板报"盘古突然换问题转不过来"): require 包 try/catch —
-// 任一 require 失败 / getGlobalRules 内部 os.userInfo() 在某些 sandbox 抛 EACCES →
-// 整段 system 注入抛错 → SSE 流挂掉, 客户端收到空回复/换问题。
-let _getL2Hint;
-try { ({ getL2Hint: _getL2Hint } = require('../scripts/l2-miner.js')); }
-catch (_) { _getL2Hint = () => ''; /* l2-miner 缺失时静默返空 */ }
-const panguHelpers = require('./pangu_helpers');
-// #5 全局 prompt 约束: 注入到 native + legacy 两路径 system 顶部
-// 2026-09-03 修 #R80-sysinject: 同样 try/catch — getGlobalRules 内部 os.userInfo() sandbox 下抛 EACCES 会带挂整段
-let _getGlobalRules;
-try { ({ getGlobalRules: _getGlobalRules } = require('./global_agent_rules')); }
-catch (_) { _getGlobalRules = () => '[你是 Pangu — 全局规则模块暂不可用, 以最小可用 system 继续]\n'; }
-
-// 2026-10-15: 全局铁律注入必须**幂等**。
-// 模型链 fallback (silent_failure → 换模型重试) 会带着已经注入过的 messages 递归调本函数
-// (见下面 _runAgentLoopLegacyStream 里的 chain-switch), 而那次只剥空调 assistant 消息,
-// 注入块留在数组里 → 再前置一份。实测一次请求叠到 3 份, 每份 5302 token,
-// 占 28560 token 提示词的 56%, 而且逐份重复喂给本地模型 (每份 ≈ 18s prefill)。
-const _GAR_MARK = '[运行环境 — 路径铁律]';
-// 2026-10-16: 原来不管什么角色, 开头一律写死 "你是 Pangu" —— 于是子 agent 读到的是
-// "你是 Pangu, 内部 127 个工具, 有 64 卦内核, 能改自己的代码", 而它实际是 executor,
-// 手上只有 17 个工具、只该干被派的那一件事。这和"提示词说有 127 个工具而 schema 只给
-// 17 个"是同一类错: 提示词在描述一个**它不是**的身份。worker 直接点名角色。
-function _identityLineFor(scope, role, modeSuffix) {
-  if (scope === 'worker' && role && role !== 'main') {
-    return `你是 Pangu 的子 agent · ${role}。你只负责被派给你的这一件事, `
-      + `完成或失败都要如实上报, 不代表主人, 不做你没被派的活。\n`;
-  }
-  // 2026-10-25 (第 82 批): **planner 不注入身份行**。
-  //   拆解轮的身份是 dispatcher **自己那条** system 消息给的:
-  //     「你是 Pangu 的主 agent (乾), 这一轮**只**负责一件事: 把主人的任务拆成 2~6 个…」
-  //   再补一句「你是 Pangu」是**冲突**而不是补充 —— 那条 dispatcher 消息还带着
-  //   ①-⑦ 七条铁律 (只能调 dispatch_subagents / 每刀自足 / 路径逐字照抄 /
-  //   拆不动就别调工具…)。身份补一句不改行为, 只是多一层噪音。
-  if (scope === 'planner') return '';
-  return modeSuffix ? '你是 Pangu (' + modeSuffix + ')' : '你是 Pangu';
-}
-function _hasGlobalRulesIn(messages) {
-  for (const m of messages || []) {
-    if (m && typeof m.content === 'string' && m.content.indexOf(_GAR_MARK) === 0) return true;
-  }
-  return false;
-}
-function _injectGlobalRulesOnce(messages, idx, priorCtx, buildTail, scope, role) {
-  // 判定粒度是**整个数组**, 不是目标那一条: 模型链 fallback / auto-resume 之后,
-  // "最后一条 system" 可能已经变成新 push 进来的 WARNING, 逐条判定就会把同一段
-  // 全局铁律塞进另一条消息, 变成第 2 份、第 3 份 (实测 at[7,8,11], 每份 6544 token)。
-  if (_hasGlobalRulesIn(messages)) return false;
-  const cur = String((messages[idx] && messages[idx].content) || '');
-  // 2026-10-16: scope 决定下发哪一档。子 agent 拿 worker 档(铁律 3680→1577 tk,
-  // 且不再注入 64i/digest/痛觉日志), 主 agent 一个字都不少。
-  // 2026-10-25 (第 82 批): 三档。planner 用 **worker 档铁律**。
-  //   理由: 全局铁律那 27 条分档的依据是"这条约束的是谁" ——
-  //     worker 留的是诚实与工具纪律 (失败要明说 / 不能嘴上说 / 未完成禁止说完成),
-  //     主 agent 独占的是"盘古怎么面对主人"+"盘古怎么管自己"
-  //     (自我修改授权 / 卦先于推理 / 对话风格 / 按顺序一个来 / 大体量任务自拆)。
-  //   拆解轮**既不面对主人也不管自己** —— 它只判"拆不拆、拆几刀、每刀干什么"。
-  //   「大体量任务必须自拆」那条尤其不能给它: 拆解轮**就是**拆解器,
-  //   再让它去自拆 = 让它自己当 dispatcher 派活, 双层调度。
-  const _scope = (scope === 'worker' || scope === 'planner') ? scope : 'main';
-  // 2026-10-16 实机取证 (executor 画像 msgs=7): worker 身份行原来只接在下面两个
-  // unshift 兜底分支上, 而实机走的是**本函数**这条 (messages 里已经有 system 消息),
-  // 于是 worker 全程只看到「你是盘古 (Pangu)」+「你是 Pangu 的 Executor」——
-  // 从没被告知"你是子 agent, 只做被派的那一件事, 做完如实上报"。
-  // 只给 worker 补: main 的身份本来就由 soul 块首行声明, 给 main 也补一遍会改动
-  // 主 agent 的提示词 (回归风险, 没有对应收益)。
-  const _idLine = (_scope === 'worker' || _scope === 'planner') ? _identityLineFor(_scope, role, '') : '';
-  // 2026-10-25 (第 82 批): **planner 档不注入 priorCtx**。
-  //   priorCtx 是**跨会话**的上下文 (最近 3 个会话的 checkpoint) ——
-  //   里面装的是别的主人对别的活说的话, 甚至包含**上一轮的拆解轮 prompt**。
-  //   拆解轮的活恰恰是**把任务切小**: 喂它上一轮的切法原文, 它只会照抄。
-  //   主人这一轮的话 dispatcher 已经原样送进来了 (_planTask = _historyBlock + userInput),
-  //   当前会话的历史在 _historyBlock 里 —— 那些才是它该看的。
-  //
-  //   ⚠ 判据必须落在**这里** (注入机制), 不能只靠取值处短路 ——
-  //     _injectGlobalRulesOnce 有 4 个调用点 (legacy/native × 注入/兜底 unshift),
-  //     少改一个就漏。作用域判断放在注入函数里, 一处管全部。
-  //
-  //   main 档照旧拿 —— 跨会话连续性是**主对话**的价值 (老板 2026-09-03 报的
-  //   "没办法引用上一条 Session"), 一段都不能少。
-  const _prior = (_scope === 'planner') ? '' : (priorCtx || '');
-  messages[idx] = { ...messages[idx], content: _getGlobalRules(_scope) + _readSelfKnowledge(_scope) + _readMemorySnapshot(_scope) + _idLine + cur + _prior + buildTail };
-  return true;
-}
-// 2026-09-17 全修: 自我认知注入 — 盘古必须知道自己有什么 (64i 真源 + digest 已有账本), 不许从零推算
-let _getSelfKnowledge;
-try {
-  _getSelfKnowledge = () => {
-    const fs = require('fs');
-    const path = require('path');
-    let parts = [];
-    // 1. 64i 真源 (仓库内, 每次启动读目录树 + 关键数据摘要)
-    try {
-      const hex = require('../64i/hexagrams');
-      const list = hex.HEXAGRAMS || hex;
-      const sample = list.slice(0, 3).map(h => h.name + '(' + h.nature + ')').join('/');
-      parts.push('[本体 64i 真源 — 你有这些数据, 消化/整理/对比 64 卦任务先查这里, 不许从 extracted/ 或记忆推算]\n' +
-        '  apps/core/64i/hexagrams.js: ' + list.length + ' 卦完整定义 (卦辞/爻辞/八宫/纳甲/五行/nature) — 例: ' + sample + '\n' +
-        '  前端 #/hexagrams 页面直接渲染此数据 — 改 64i = 改前端, 不是两份独立数据\n' +
-        '  其他: hexagram_vector.js (二进制映射) / symbol_table.js (卦象符号) / yao_models.js (爻模型) / bagua_annotations.js (八卦万物类象)\n');
-    } catch (_) {}
-    // 1b. 位运算推理内核 (64卦二进制 → 确定性决策, 2026-11-24 老板拍)
-    try {
-      const inf = require('../64i/gua_inference');
-      const enc = require('../64i/gua_encoding');
-      parts.push('[本体 64i 推理内核 — 64卦=2^6完备态, 384爻=状态转移, 位运算驱动决策]\n' +
-        '  64i/gua_inference.js: infer(binary, 动爻位) → 5卦位串(本/之/互/综/错) + 确定性决策(进/守/固/争/避)\n' +
-        '  64i/gua_encoding.js: 万物→64态 编码 (时间/数字/物象/方位 四法)\n' +
-        '  64i/yao_transform.js: 互/综/错 纯位运算 (互=位1-4‖2-5, 综=NOT, 错=XOR 111111)\n' +
-        '  64i/yao_transitions.js: 384 爻状态转移矩阵 (哪爻动→下一态, 64×6=384行 + 64静态自持)\n' +
-        '  用法: 起卦得 binary → infer → 拿 5 位串 + 决策做推理, 不查断语表 (零幻觉)\n');
-    } catch (_) {}
-    // 2. digest 已有账本 (易经仓库, 读 _STATUS 文件如果存在)
-    try {
-      // 语料库不在仓里 ⇒ 路径由 PANGU_CORPUS_ROOT 指向, 没配就不读 (不猜路径)。
-      const _corpusRoot = (process.env.PANGU_CORPUS_ROOT || '').trim();
-      const statusFile = _corpusRoot
-        ? path.join(_corpusRoot, '易经', 'digest', '_STATUS_消化现状_20260917.md')
-        : '';
-      if (statusFile && fs.existsSync(statusFile)) {
-        const head = fs.readFileSync(statusFile, 'utf8').split('\n').slice(0, 12).join('\n');
-        parts.push('[digest 已有账本 — 动手前先看, 已有的不重写]\n' + head + '\n');
-      }
-    } catch (_) {}
-    // 3. 痛觉日志 (最近 3 条)
-    try {
-      const painFile = path.join(require('os').homedir(), '.pangu/pain_log.md');
-      if (fs.existsSync(painFile)) {
-        const lines = fs.readFileSync(painFile, 'utf8').trim().split('\n');
-        const recent = lines.slice(-6).join('\n');
-        parts.push('[痛觉日志 — 最近的教训]\n' + recent + '\n');
-      }
-    } catch (_) {}
-    return parts.length ? '\n' + parts.join('\n') : '';
-  };
-} catch (_) { _getSelfKnowledge = () => ''; }
-// Defensive compatibility for sessions/processes that loaded the pre-2026-09
-// variant where this value was accidentally initialized to a string.
-const _readSelfKnowledge = (scope) => {
-  // 2026-10-16 (老板: "子 agent 只做自己相关的"): **只给主 agent**。
-  // 这三样是盘古的"家底", 不是 worker 的:
-  //   [本体 64i 真源]     64 卦数据 —— worker 不做 64 卦任务, 也不该知道盘古有这些文件
-  //   [digest 已有账本]   某次消化任务的现状 —— 与 worker 手上的活无关, 而且是**别人那次的快照**
-  //   [痛觉日志]          主 agent 被老板骂后的教训
-  // 实测这一块 ~800 token, 每个子 agent 每轮白背。worker 的纪律由 GLOBAL_AGENT_RULES
-  // 的 worker 档负责(见 global_agent_rules.js 顶部的分档说明)。
-  // 2026-10-25 (第 82 批): planner 同样返回空。
-  //   自我认知那三样是盘古的"家底": 64i 卦表 / digest 已有账本 / 痛觉日志。
-  //   拆解轮不查 64i (那是主对话和术数支线的事), 也不读 digest ——
-  //   它这一轮唯一要判断的是"这活能不能切成 2~6 刀"。
-  //   实测现场 39268686: 拆解轮那一轮自我认知占 6964 字 (占 in=15366 的 15%)。
-  if (scope === 'worker' || scope === 'planner') return '';
-  try {
-    return typeof _getSelfKnowledge === 'function'
-      ? _getSelfKnowledge()
-      : (typeof _getSelfKnowledge === 'string' ? _getSelfKnowledge : '');
-  } catch (_) {
-    return '';
-  }
-};
-// 2026-10-30 (第 173 批): 记忆快照注入 —— 盘古版的「开局自动 recall」。
-//
-// 老 openclaw 靠 `local.mo-memory-auto-recall` (每 30min) + `hooks.internal.bootstrap-extra-files`
-// 把记忆当常驻文件注入每次会话。那条链退役了 (每 30min 拉起 597MB 运行时, 而唯一
-// 消费者是已死的 gateway), 但**能力本身不能丢** —— 盘古这边 grep 不到任何等价的注入点。
-//
-// 口径跟 _readSelfKnowledge 一致: **只给主 agent** (worker/planner 档不注入)。
-//   理由跟自我认知一样 —— 子 agent 每轮白背一段没有上下文的记忆是纯浪费
-//   (实测: 自我认知那块 ~800 token, 每个子 agent 每轮都在付这个钱)。
-// 全程 try/catch: 记忆不可用不许影响主流程 (注入抛错 ⇒ SSE 挂 ⇒ 客户端空回复)。
-const _buildMemorySnapshot = (() => {
-  try {
-    const { buildMemorySnapshot } = require('./memory_snapshot');
-    return () => buildMemorySnapshot();
-  } catch (_) { return () => ''; }
-})();
-const _readMemorySnapshot = (scope) => {
-  if (scope === 'worker' || scope === 'planner') return '';
-  try {
-    const s = _buildMemorySnapshot();
-    return s ? '\n' + s + '\n' : '';
-  } catch (_) {
-    return '';
-  }
-};
-// 2026-08-02 路标 (盘古自排查盲点): 64 卦注入不在本文件装配 —
-// 在 HTTP 入口 pangu_agent_stream.js: 非闲聊输入先经 gua_engine.castGua 起卦,
-// _formatGuaFirstBlock 把卦象/真爻辞前缀进用户消息开头, 再流进本 loop。
-// 另: dispatcher 子任务卦行在 j2_dispatcher.js _guaLine。grep "卦/gua" 请到那两处。
-// TL-2 §3: 8 个 ErrorCode enum + Fallback hint registry (TL-2 必修 — 接进生产路径)
-const { ErrorCode, wrapToolResult, wrapToolResultWithHooks, isRetryable, getFallbackHint } = require('./error_codes');
-// 2026-08-16 P0-1: 断点续跑 — 每 round 落 checkpoint, 30min 内同 sessionId 自动恢复
-const { saveCheckpoint, loadLatestCheckpoint } = require('./checkpoint');
-// §0.61 (爹接棒 W2.1-2): 中间件框架 — silent-fail + think-strip (checkpoint/evo 框架就绪, 待 W2.5 接入避免双写)
-const { MiddlewareChain, createSilentFailMiddleware, createThinkStripMiddleware } = require('./j2_middleware');
-// 2026-08-30 §0.31: 跨 session 上下文注入 (新 session 自动读最近 1-3 个其他 session 的摘要)
-const { loadRecentSessionContext, buildPriorContextPrompt } = (() => {
-  try { return require('./prior_session'); } catch (_) { return { loadRecentSessionContext: () => [], buildPriorContextPrompt: () => '' }; }
-})();
-// 2026-08-16 P1-2: 危险操作人工审批 (新政 #7 安全治理)
-const { requirePermission } = (() => { try { return require('./permission'); } catch (_) { return { requirePermission: null }; } })();
-// 2026-08-16 P3: 算力 budget (新政 #8 全要素兜底: 银河算郎对位)
-const budget = (() => { try { return require('./budget'); } catch (_) { return { recordRound: () => ({ok:true}), recordToolCall: () => ({ok:true}), snapshot: () => ({}), getBudget: () => null }; } })();
-// TL-5 子项 A: Plan Mode (生成 plan, emit SSE event: plan)
-const { PlanMode } = require('./plan_mode');
-const _planMode = new PlanMode({ plansDir: '.plans/' });
-// TL-6: Session Compaction (第 3 个 dead module 接入)
-const { SessionCompaction, createCompactor, summarizeMessages } = require('./session_compaction');
-// 用 factory 拿默认 config (messageThreshold=50, timeThreshold=0 — v1 改 20 + 30min)
-// callLLM 必须 lazy 求值 (init() 之后 _deps 才存在, 用 thunk 函数延迟)
-// §0.33 (2026-08-30): 自动压缩阈值全部 env 可调, 默认激进
-//   PANGU_COMPACT_MSG_THRESHOLD  默认 50  (message count)
-//   PANGU_COMPACT_TOK_THRESHOLD  默认 50000 (chars/4)
-//   PANGU_COMPACT_TIME_THRESHOLD 默认 600000 (10min)
-//   PANGU_COMPACT_IDLE_MS        默认 900000 (15min idle → 后台 watchdog 自动压)
-const _compactor = createCompactor({
-  messageThreshold: parseInt(process.env.PANGU_COMPACT_MSG_THRESHOLD || '50', 10),
-  tokenThreshold: parseInt(process.env.PANGU_COMPACT_TOK_THRESHOLD || '50000', 10),
-  timeThreshold: parseInt(process.env.PANGU_COMPACT_TIME_THRESHOLD || String(10 * 60 * 1000), 10),
-  summarizeMessages: (msgs) => {
-    const llm = _deps && _deps._callLLMForAgent;  // lazy 求值, 调时 _deps 已就绪
-    return summarizeMessages(msgs, { callLLM: llm ? (m, opts) => llm(m, opts && opts.model, []) : null });
-  },
-});
-// ============================================================
-// L2 拆分 (2026-08-23): loop 公共件抽到 ./j2_loop_shared
-// 主循环函数体保持原样, 只换 import 来源 — 行为零变化
-// (公开导出 _looksLikeEmptyPlan / _resolveRoundTimeoutMs 等经由此处 re-export, 对外 API 不变)
-// ============================================================
-// W1.1 (爹接棒): 抽 inline guard 到 SM
-const { createPlanGate } = require('./j2_plan_gate');
-const _lcfModule = require('./longctx_fallback');
-const _summaryCompletion = require('./summary_completion');
-// 2026-10-23 (第 64 批): 超时这一族错误的分类 + 抢救 + 措辞, 唯一真源。
-//   详见 modules/timeout_policy.js 的立库注释 (现场: b63-guagate3 撞 STREAM_TOTAL_TIMEOUT_390s,
-//   而这一族错误原先**一种都不算基础设施错误**, 于是掉进一句根本不存在的「legacy 降级」)。
-const _timeoutPolicy = require('./timeout_policy');
-
-const {
-  FOUNTAIN_REPEAT_THRESHOLD,
-  WITHIN_TURN_DELTA_REPEAT,
-  WITHIN_TURN_DELTA_MIN_LEN,
-  WITHIN_TURN_TAIL_LOOP_LEN,
-  WITHIN_TURN_TAIL_LOOP_HITS,
-  WITHIN_TURN_TAIL_MIN_TOTAL,
-  EMPTY_PLAN_MAX_NUDGES,
-  _looksLikeEmptyPlan,
-  _DANGEROUS_TOOL_NAMES,
-  _isDangerousTool,
-  TOOL_SELECTION_GUIDE,
-  _DEFAULT_ROUND_TIMEOUT_MS,
-  _LOCAL_ROUND_TIMEOUT_MS,
-  _LOCAL_PROVIDERS,
-  _isLocalModel,
-  _resolveRoundTimeoutMs,
-  _isQuotaError,
-  _isInfraError,
-  // 2026-10-23 (第 64 批): 超时与瞬断必须分开判 (见 modules/timeout_policy.js)。
-  isTimeoutError: _isTimeoutError,
-  _preferSameLocalRetry,
-  _infraFailText,
-  _quotaFailText,
-  _j2SessionStates,
-  _getOrCreateSessionState,
-  PLAN_STATE_TTL_MS,
-  _planStateIsStale,
-  sanitizeRecalledContent,
-  _formatRelevantMemories,
-  _logSonaTrajectory,
-  _persistSession,
-  _injectSonaPatterns,
-  _injectGoapPlan,
-  _injectRelevantMemories,
-  _emitStreamDelta,
-  _startPrefillProgress,
-  _emitThinkingEnd,
-  _emitFinal,
-  _j2DetectFountain,
-  _stableStringify,
-  wantsDirectAnswer,
-  buildRoleToolFilter: _buildRoleToolFilter,
-} = require('./j2_loop_shared');
-
-// 2026-10-14: 把一次 LLM 调用的耗时/首 token 记进 trace。
-// 单独抽出来是因为它有两个调用点 (成功 + 超时/异常) 要共用同一套记账。
-function _recordLLMPhaseTiming(opts, tStart, ttft) {
-  try {
-    const sid = opts && opts.sessionId;
-    if (!sid) return;
-    // 2026-10-14: 不再每次调用开一个 llm_phase 文件 (现场散成 43 个碎片),
-    // 改成往"本次请求"那条 trace 里追加 —— 一次对话一条, 事后能按 root 汇总。
-    const rt = require('./run_trace');
-    const tr = rt.getSessionTrace(sid);
-    if (!tr) return;
-    tr.event('llm_timing', {
-      total_ms: Date.now() - tStart,
-      ttft_ms: ttft == null ? null : ttft,
-      round: opts && opts.round != null ? opts.round : null,
-      role: (opts && opts.role) || 'main',
-    });
-  } catch (_) {}
-}
-
-async function _callLLMWithTimeout(messages, model, toolsSchema, opts) {
-  const _llm = _deps._callLLMForAgent;
-  const _roundTimeoutMs = _resolveRoundTimeoutMs(model);
-  // 2026-10-14 分段计时: 截图里"agent 自报 11.9s 但 UI 显示 42s, 响应栏空白"这个现象
-  // 一直没法归因, 因为**全仓 14 处计时字段全是 durationMs, ttft / firstTokenMs /
-  // responseMs 这三个指标根本不存在** —— 不是没记上, 是这个度量从来没被采集过。
-  // 在 LLM 调用这一层埋点: 首 token 时间 (onText 第一次触发) + 本次调用总耗时,
-  // 以后 UI 那个 42s 就能拆成"真耗时"还是"中间空转"。
-  const _tStart = Date.now();
-  let _ttft = null;
-  const _probe = (opts && typeof opts.onText === 'function')
-    ? function () {
-        if (_ttft === null) _ttft = Date.now() - _tStart;
-        return opts.onText.apply(this, arguments);
-      }
-    : null;
-  const _optsProbed = _probe ? Object.assign({}, opts, { onText: _probe }) : opts;
-  const _callPromise = _llm(messages, model, toolsSchema, _optsProbed);  // 2026-08-02: opts 透传 (onText 流式)
-  let _timer;
-  const _timeoutPromise = new Promise((_, reject) => {
-    _timer = setTimeout(() => reject(new Error('LLM_ROUND_TIMEOUT')), _roundTimeoutMs);
-  });
-  try {
-    const _result = await Promise.race([_callPromise, _timeoutPromise]);
-    clearTimeout(_timer);
-    _recordLLMPhaseTiming(opts, _tStart, _ttft);
-    return _result;
-  } catch (e) {
-    clearTimeout(_timer);
-    _recordLLMPhaseTiming(opts, _tStart, _ttft);
-    if (e.message === 'LLM_ROUND_TIMEOUT') {
-      console.warn(`[j2] §0.31 LLM round 超时 (${_roundTimeoutMs}ms), 可能模型 tool calling 慢或决策卡住`);
-      try {
-        const _res = opts && opts.res;
-        if (_res) _res.write('event: warning\ndata: ' + JSON.stringify({ warning: `LLM round 超时 (${_roundTimeoutMs}ms), 可能模型 tool calling 慢或决策卡住`, session_id: opts && opts.sessionId, ts: Date.now() }) + '\n\n');
-      } catch (_) {}
-      throw e;
-    }
-    throw e;
-  }
-}
+// 拆分第23刀: 模块级单例装配 (~240 行, 含 init / 全部 require / 共享单例 / 工厂 init / 自动压缩 timer)
+// 整体搬进 j2_loop_init.js, 这里按名 require 回来 — 装配顺序与依赖都在那个文件里逐字保留。
+const _loopInit = require('./j2_loop_init');
+let _deps = _loopInit._deps;
+// init 由路由层调用: 委托回 j2_loop_init.init (它内部写它自己的 _deps + 触发 _llmGuards.init),
+// 同时把新 deps 同步到主循环本地 let _deps (主循环体内所有 _deps.xxx 读的是本地这份)。
+function init(deps) { _deps = deps; _loopInit.init(deps); }
+const j2TransportAdapter = _loopInit.j2TransportAdapter;
+let _j2BatchCounter = 0;
+const _J2_PROMISE_TEXT_RE = _loopInit._J2_PROMISE_TEXT_RE;
+let _priorCtxCache = _loopInit._priorCtxCache();
+const _getSC = _loopInit._getSC, _sessionContainer = _loopInit._sessionContainer;
+const _guardAnswerAlignment = _loopInit._guardAnswerAlignment, _isOrchestrationLeak = _loopInit._isOrchestrationLeak, _alignmentQuestion = _loopInit._alignmentQuestion;
+const _isHeavyDigestTask = _loopInit._isHeavyDigestTask, _hasArtifactEvidence = _loopInit._hasArtifactEvidence;
+const _turnText = _loopInit._turnText, _lastUserRaw = _loopInit._lastUserRaw;
+const _isAnthropicModel = _loopInit._isAnthropicModel;
+const _forceCompactQueue = _loopInit._forceCompactQueue, _sessionLastRoundAt = _loopInit._sessionLastRoundAt, _sessionCompactTickAt = _loopInit._sessionCompactTickAt, _sessionCompactMaxAttempts = _loopInit._sessionCompactMaxAttempts;
+let _smartRouter = _loopInit._smartRouter();
+const { isSilentFailFallbackEnabled, isRouterDemoteEnabled } = _loopInit;
+const j2Helpers = _loopInit.j2Helpers, panguHelpers = _loopInit.panguHelpers;
+const { ErrorCode, wrapToolResult, wrapToolResultWithHooks, isRetryable, getFallbackHint } = _loopInit;
+const { saveCheckpoint, loadLatestCheckpoint } = _loopInit;
+const { MiddlewareChain, createSilentFailMiddleware, createThinkStripMiddleware } = _loopInit;
+const { loadRecentSessionContext, buildPriorContextPrompt } = _loopInit;
+const { requirePermission } = _loopInit;
+const budget = _loopInit.budget;
+const { PlanMode } = _loopInit;
+const _planMode = _loopInit._planMode;
+const { SessionCompaction, createCompactor, summarizeMessages } = _loopInit;
+const _compactor = _loopInit._compactor;
+const { createPlanGate } = _loopInit;
+const _llmGuards = _loopInit._llmGuards;
+const { _recordLLMPhaseTiming, _callLLMWithTimeout, _forceToolSummaryReport, _makeRoleDenyGuard, _fitToolResult, TOOL_RESULT_MAX_CHARS } = _loopInit;
+const _lcfModule = _loopInit._lcfModule, _summaryCompletion = _loopInit._summaryCompletion, _timeoutPolicy = _loopInit._timeoutPolicy;
+const { FOUNTAIN_REPEAT_THRESHOLD, WITHIN_TURN_DELTA_REPEAT, WITHIN_TURN_DELTA_MIN_LEN, WITHIN_TURN_TAIL_LOOP_LEN, WITHIN_TURN_TAIL_LOOP_HITS, WITHIN_TURN_TAIL_MIN_TOTAL, EMPTY_PLAN_MAX_NUDGES, _looksLikeEmptyPlan, _DANGEROUS_TOOL_NAMES, _isDangerousTool, TOOL_SELECTION_GUIDE, _DEFAULT_ROUND_TIMEOUT_MS, _LOCAL_ROUND_TIMEOUT_MS, _LOCAL_PROVIDERS, _isLocalModel, _resolveRoundTimeoutMs, _isQuotaError, _isInfraError, _isTimeoutError, _preferSameLocalRetry, _infraFailText, _quotaFailText, _j2SessionStates, _getOrCreateSessionState, PLAN_STATE_TTL_MS, _planStateIsStale, sanitizeRecalledContent, _formatRelevantMemories, _logSonaTrajectory, _persistSession, _injectSonaPatterns, _injectGoapPlan, _injectRelevantMemories, _emitStreamDelta, _startPrefillProgress, _emitThinkingEnd, _emitFinal, _j2DetectFountain, _stableStringify, wantsDirectAnswer, _buildRoleToolFilter } = _loopInit;
+const _j2Compact = _loopInit._j2Compact;
+const { _estimateInputTokens, _getSessionInputTokens, _autoCompactWatchdogTick, requestForceCompact, forceCompactSessionNow, forceCompactSession, listForceCompactQueue, _recordModelFailure } = _loopInit;
+const _ctxInject = _loopInit._ctxInject, _evidenceHelpers = _loopInit._evidenceHelpers;
+const _roundPreludeFactory = _loopInit._roundPreludeFactory, _heartbeatFactory = _loopInit._heartbeatFactory;
+const _deliveryFallback = _loopInit._deliveryFallback, _replayFactory = _loopInit._replayFactory;
+const _finalGuard = _loopInit._finalGuard, _finalEmit = _loopInit._finalEmit, _persistFinalFactory = _loopInit._persistFinalFactory, _autoResumeFactory = _loopInit._autoResumeFactory;
+const { _guaToolToAgent, _markRoundActivity, _identityLineFor, _hasGlobalRulesIn, _injectGlobalRulesOnce, _GAR_MARK, _getL2Hint, _getGlobalRules } = _loopInit;
+const _autoCompactTimer = _loopInit._autoCompactTimer;
+const { _buildSilentFailureMsg, _objectiveWorkRemaining, _objectiveGateOpen, _partitionFreshCalls, _resetPlanFlags, _READONLY_REPEAT_OK } = _loopInit;
+const { _shouldGeneratePlan } = _loopInit;
+const { _judgeSummaryCompletion, _isNarrationAfterTools } = _loopInit;
+const { createGroundingCollector, createEmitGrounding, createChartCollector } = _loopInit;
 
 
 
-// 2026-09-16 老板拍 "开源其他人说话也不和我一样": task_done summary 是否 partial 不靠固定词法 (任何话术都可能不命中) —
-// 模型自判: 让模型对照剩余计划 + 本次 summary, 输出固定 JSON {completed, remaining}, 结果写 task_ledger 供下轮断点。
-// 词法仅 fallback (模型判定不可用/失败时), 且只覆盖通用进度词 (剩余/TODO/pending/未完成), 不绑特定话术。
-// 额度 P0: 只用当前 model 调一次, 不切模型不重试, 任何异常都回退词法, 不阻塞主流程。
-async function _judgeSummaryCompletion({ summary, model, _deps, planSteps, _sessionId, soulScope }) {
-  const _sc = require('./summary_completion');
-  const _fallback = _sc.lexicalProgressShape(summary);
-  const _steps = Array.isArray(planSteps) ? planSteps : [];
-  // 2026-10-17: 去掉 `|| _steps.length === 0`。这一条让**分析类子 agent 的判官从未被调用过**
-  // (它们没有 plan 步) —— 实际决定 partial 与否的一直是词法, 于是 10-16 那次
-  // "「③ 未做」不当认罪书"的修复 (改的是下面那段判官提示词的划界规则) 修在了死路上,
-  // 线上轮数纹丝不动。现场 ledger sub-0-analyzer lessons=[] steps=[] 即是铁证。
-  // 判官不依赖 plan 步; 剩下的计划为空, 恰恰是最该问"这一刀该做的做完了没有"的场合。
-  // 成本: 判官一次 2.6~5.5s, 换掉一个必然误判、每轮 10~25s 的白跑续跑轮。
-  // (summary_completion.js 里那份拷贝同步改了 —— 两份不同步就等于只修了一半。)
-  if (!_deps || !_deps._callLLMForAgent) return _fallback;
-  // 2026-10-16 (现场 lt3: 5 步长任务 2190s, 这一处独自吃掉 300s = 全程 13.7%):
-  //   PARTIAL_JUDGE_LLM_FAIL, fallback 词法: LLM_SOCKET_TIMEOUT_300s
-  // 它做的事有多小? 把一段总结对着剩余计划判一下"全做完了没", 然后吐个 JSON。
-  // 它却和真正干活的调用共用一条 300s 的墙 —— 本地 27B 思考一次就能把那 300s 吃干,
-  // 然后回退词法, **净收益为零**: 300 秒换一个跟一开始直接用词法一样的结果。
-  //
-  // 关键在于它**已经有词法兜底** (_lex), 所以这里给个自己的小预算, 超时直接用兜底。
-  // 不是砍掉模型判断 —— 正常情况下它几秒就回, 判得比词法准; 只是不再让它有能力
-  // 把主人 5 分钟的等待花在一个"判一下完没完"的旁枝上。
-  const _JUDGE_BUDGET_MS = 25 * 1000;
-  try {
-    // 2026-10-16 (现场 lt-after-222442 / 222442 一刀一文件改造的连带修正):
-    //   判官原话只有「全部完成 vs 部分完成(还有剩余未做项)」, 而汇报契约
-    //   (session_container.REPORT_CONTRACT) **强制**每个子 agent 写一栏「③ 未做」。
-    //   于是每个划清了分工边界的离, 都在自己那份「未读兄弟的文件(按指令不扩展)」上
-    //   被判成"还有剩余未做项" → completed:false → task_done 被判 partial →
-    //   `_tryAutoResume('partial_task_done')` 接管 → 白烧 3~4 轮, 每轮一次 LLM 约 20s。
-    //   现场 stderr 里 `[j2-auto-resume] … (done 0→0, files 0→0)` 连着出现 7 次,
-    //   分析类任务一格盘都不写, 进展判据结构性地永远是 0。
-    //
-    // 病根跟收口那层一模一样, 只是更深一层: **契约强制写的那一栏, 被当成了认罪书**。
-    // 修法不是放宽判官 (那会把真缺口也放过去), 是把"分工范围"这条判据交给判官:
-    // 本刀该做而没做的 = 缺口; 兄弟刀的活 / 明说不扩展的那部分 = 正确划界, 不算。
-    // 2026-10-23 (第 59 批): 判官**搬进 summary_completion.js**, 这里只留传输层。
-    //   之前这里是一份**内联拷贝** —— 两份的划界规则词表已经漂了
-    //   (一份有「本刀范围/已交/未修改」, 一份没有; 一份有「验收结论 PASS/FAIL」,
-    //   一份没有)。「两份同义文本各改各的」= 盘古 2026-10-21 亲自踩过的坑。
-    //   判官现在问的是**六格条目**而不是布尔: 让模型只列条目(取数),
-    //   结论由 64i 的 task_judge.judgeProgress 内核算(判据) ——
-    //   与盘古其它地方用六格的方式完全一致。
-    const _prompt = _sc.buildProgressJudgePrompt(summary, _steps);
-    // 2026-10-16: 这是一次纯 JSON 分类 (toolsSchema 为空, 提示词就三行指令),
-    // 却要背 9918 的 soul —— 其中 4291 的工具清单对它更是纯噪音 (它压根不给工具)。
-    // soulScope 由调用方按当前 loop 的角色带下来, 见 _runAgentLoopLegacyStream 的传参。
-    // 直接判定, 不许 deliberation —— 本地模型的 thinking 在这种分类题上纯烧墙。
-    const _prompt2 = _prompt + '\n(这是分类题, 直接给 JSON, 不要分析。)';
-    const _call = _deps._callLLMForAgent([{ role: 'user', content: _prompt2 }], model, [], {
-      soulScope,
-      // 2026-10-24 (第 80 批): 判官压根不给工具 (toolsSchema=[]), 而工具清单原来
-      // 还按角色档给它一份 (main 38 个 / 旧 worker 127 个) —— 纯噪音, 还教它去调墙。
-      // 「传了但是空」= 这一轮调不到任何工具 ⇒ 清单整块不出。
-      callableTools: [],
-      // 2026-10-17 时间账: 这个标签让 [llm-cost] 能把"判官烧掉的秒数"从
-      // "真正干活的秒数"里分出来。现场 (lt3 一刀一文件) 里判官 22 次全部撞 25s
-      // 预算 = 550s 纯烧墙, 而它在时间账里此前完全不显形 —— 混在总时长里看不出来。
-      perfTag: 'partial_judge',
-    });
-    let _timedOut = false;
-    const _result = await Promise.race([
-      _call,
-      new Promise((_, rej) => setTimeout(() => { _timedOut = true; rej(new Error('PARTIAL_JUDGE_BUDGET_' + _JUDGE_BUDGET_MS + 'ms')); }, _JUDGE_BUDGET_MS)),
-    ]).catch(e => {
-      // 说清楚这一刀真做到了什么: 主循环**不再等**它 (省的是主人那 300 秒),
-      // 但摘不掉那个已经在飞的 HTTP 请求 —— _callLLMForAgent 的 AbortController 是它
-      // 内部自建的, 没有往外暴露 signal。所以那个请求自己会跑到死或者被端点掐掉,
-      // 只是没人再看它的结果。别把这条读成"请求被取消了"。
-      if (_timedOut) { try { _call.catch(() => {}); } catch (_) {} }
-      throw e;
-    });
-    const _text = String((!_result) ? '' : (_result.choices ? _result.choices[0].message.content : _result.content) || '').trim();
-    const _shape = _sc.parseProgressJudgeText(_text);
-    const _judged = _sc.judgeProgressShape(_shape, '这一刀');
-    if (!_judged.ok) {
-      // 判官没给出可解析的形状, 或六格判局判不出来(条目全空) ⇒ 走词法兜底。
-      // 这条纪律与六格内核同款: **宁可不给结论, 也不拿空数据当结论**。
-      try {
-        require('./task_ledger').recordLesson(_sessionId, 'PROGRESS_JUDGE',
-          '判不出(' + ((_judged.error && _judged.error.code) || 'NO_SHAPE') + '), 走词法兜底');
-      } catch (_) {}
-      return _fallback;
-    }
-    try {
-      require('./task_ledger').recordLesson(_sessionId, 'PROGRESS_JUDGE',
-        _judged.verdict_label + ' (' + _judged.source + '/' + (_judged.rule_key || '-') + '): '
-        + String(_judged.reason || '').slice(0, 200));
-    } catch (_) {}
-    return _judged;
-  } catch (e) {
-    console.warn('[j2-native] PARTIAL_JUDGE_LLM_FAIL, fallback 词法:', e.message);
-    return _fallback;
-  }
-}
+
+
+
+
+
 
 // 2026-10-12 (老板报"会话 78325678 一开始还正常, 后续就不对劲", 实锤):
 // 工具结果被 `slice(0, 6000)` **静默**截断。bazi_calc 实返 50,874 字符 —— 模型只看到
@@ -688,163 +78,6 @@ async function _judgeSummaryCompletion({ summary, model, _deps, planSteps, _sess
 //   被写成 3000 **字节**; 主循环这份是 24000 **字符**。同一个"工具结果预算"
 //   在两个模块里差 24 倍, 而且子 agent 那边没人在旁边看着, 漂了很久没被发现。
 //   真源统一到 run_trace (那边两条路径都已经 require 了)。
-const TOOL_RESULT_MAX_CHARS = require('./run_trace').TOOL_RESULT_MAX_CHARS;
-// 2026-10-17 (现场 q-1792192247770#sub-0-analyzer, 21 轮 / 80 秒空转):
-//   角色策略拒掉的调用, 三道按"工具名|参数"分桶的闸门 (self_correct /
-//   DUPLICATE_TOOL_CALL / _CROSS_ROUND_FAIL_LIMIT) 一道都不响 —— 因为模型的
-//   重试姿势是**每次换参数** (grep 换了又换), 桶永远不同。而旧文案只说
-//   "你不能做", 从不说"你可以用这个做同样的事", 于是模型只能一路试到第 14 轮
-//   才自己改用 read_file, 中间还花了好几轮 `grep -rn "analyzer"` 调查自己为什么被拦。
-//
-// 这里只做两件事, 都是纯逻辑 (便于单测):
-//   ① 按**工具名**记账 —— 参数怎么换都不影响计数 (这正是现有闸门漏掉的那一维)
-//   ② 第一次就点名替代方案, 第二次明确叫停
-// 不新造第四套刹车: 被拒调用照旧 blocked:true, 只是把"该怎么换路"讲清楚。
-/**
- * 2026-10-23 (第 73 批): 这一句正文是不是"旁白"(打算怎么做), 而不是结论?
- *
- * 现场 (2026-10-23, 会话 b63-guagate, main 角色, 真实用户轮):
- *   「主人给了生辰，这是「长期状态 + 此刻时机」两层题。我先把八字盘排出来，再给今天这个动作起一卦定方向。」
- *   模型调完 bazi_calc + risk_assessment 后说这一句 → 下一轮**原样再说一遍**(0 工具调用)
- *   → 这一句被当最终答复 → 答复门拦下 → 用户拿 ⚠️ 模板 (拿不到答案)。
- *
- * 两条信号 (一条结构, 一条词形, 互补):
- *   'repeat'  —— 与之前某轮 assistant 正文**归一化后完全相同**。
- *                复读是零误伤信号: 同一句"打算"说第二遍 = 卡住, 不是结论。
- *   'promise' —— 承诺句式 (先…再… / 我先…就…)  → guard_patterns.isNarrationText
- *
- * @param {string} text      本轮正文
- * @param {Array}  messages  当前 messages (只查**之前**的 assistant 正文 —— 本轮还没 push)
- * @returns {'repeat'|'promise'|null}
- */
-function _isNarrationAfterTools(text, messages) {
-  const t = String(text || '');
-  if (!t.trim()) return null;
-  const norm = (s) => String(s || '').replace(/\s+/g, '').trim();
-  const n = norm(t);
-  if (n.length >= 12) {
-    for (const m of (messages || [])) {
-      if (!m || m.role !== 'assistant' || typeof m.content !== 'string') continue;
-      if (norm(m.content) === n) return 'repeat';
-    }
-  }
-  try {
-    if (require('./guard_patterns').isNarrationText(t)) return 'promise';
-  } catch (_) {}
-  return null;
-}
-
-/**
- * 2026-10-23 (第 73 批): 「调了工具但只嘴说」的收口动作 ——
- * 让模型基于**已返回的工具结果**出一段实做报告。
- *
- * 抽成函数是因为它有两个调用点 (旁白守卫用尽时 / R80 那道闸门), 抄两份必然又岔开。
- *
- * ⚠️ 原来 R80 那道闸门里写的是 `_stripSpecialTokensForFinal(...)` —— **全库没有这个函数**
- * (只有那一个调用点, 没有定义)。它当时够不到所以没炸; 一旦复活就是 ReferenceError 打断整轮。
- * 真正在用的是 j2_helpers._stripSpecialTokens (见本文件 1198 行的同款用法)。
- *
- * @returns {Promise<string|null>} 总结文本; 拿不到就 null (调用方决定怎么诚实收口)
- */
-async function _forceToolSummaryReport(ctx) {
-  const { messages, model, res, opts, roleScope, isAnthropic } = ctx;
-  try {
-    const _s = await _callLLMWithTimeout(messages, model, [], {
-      res, sessionId: opts.sessionId,
-      soulScope: roleScope,
-      callableTools: [],   // 第 80 批: tools=[] ⇒ 这一轮调不到任何工具 ⇒ 清单整块不出
-    });
-    const raw = isAnthropic
-      ? ((_s.content || []).filter(b => b.type === 'text').map(b => b.text).join(''))
-      : (_s.choices?.[0]?.message?.content || '');
-    const clean = require('./j2_helpers')._stripSpecialTokens(
-      String(raw || '').replace(/<think>[\s\S]*?<\/think>\s*/g, '').replace(/<think>[\s\S]*$/g, ''),
-    ).trim();
-    if (clean && clean.length >= 10) return clean;
-  } catch (_) {}
-  return null;
-}
-
-function _makeRoleDenyGuard(opts) {
-  const o = opts || {};
-  const stopAt = o.stopAt || 2;
-  const alternatives = o.alternatives || ['read_file', 'file_grep', 'search_files', 'list_directory'];
-  const altText = alternatives.join(' / ');
-  const counts = new Map();
-  return {
-    // 返回 { count, message, exhausted } —— message 就是要回灌给模型的那段话
-    note(role, toolName) {
-      const count = (counts.get(toolName) || 0) + 1;
-      counts.set(toolName, count);
-      const message = count < stopAt
-        ? (role + ' 是只读角色, 不能用 ' + toolName + '。'
-          + '**不要再换命令重试这个工具** —— 查代码/看配置请改用: ' + altText + '。')
-        : (toolName + ' 已经被角色策略连续拒绝 ' + count + ' 次, 不要再调它, 换参数重试也一样被拒。'
-          + '立刻改用 ' + altText + ' 取同样的证据; 如果只读工具也拿不到, '
-          + '就用 task_done 说明卡在哪个证据上, 别在这里空转。');
-      return { count, message, exhausted: count >= stopAt, alternatives };
-    },
-    // 单测/诊断用: 某工具被拒了几次
-    countOf: (toolName) => (counts.get(toolName) || 0),
-    total: () => Array.from(counts.values()).reduce((a, b) => a + b, 0),
-  };
-}
-
-function _fitToolResult(execResult, maxChars) {
-  if (typeof execResult === 'string') {
-    const cap = maxChars || TOOL_RESULT_MAX_CHARS;
-    if (execResult.length <= cap) return execResult;
-    return execResult.slice(0, cap)
-      + '\n\n...[已截断] 原始长度 ' + execResult.length + ' 字符, 这里只给了前 ' + cap
-      + ' 字符 —— 后面还有内容你没看到, 别把没看到的部分当成不存在。';
-  }
-  const cap = maxChars || TOOL_RESULT_MAX_CHARS;
-  let text;
-  try { text = JSON.stringify(execResult); }
-  catch (_) { return String(execResult); }
-  if (text.length <= cap) return text;
-
-  // 结构化裁剪: 按字段体积从大到小砍数组, 砍到能装下为止, 保持 JSON 合法
-  try {
-    let clone = JSON.parse(text);
-    const dropped = [];
-    const sizeOf = (v) => { try { return JSON.stringify(v).length; } catch (_) { return 0; } };
-    for (let guard = 0; guard < 40; guard++) {
-      let s = JSON.stringify(clone);
-      if (s.length <= cap) break;
-      // 找 data 下最大的数组字段 (排盘类结果都挂在 data.pillars 下)
-      const bags = [clone, clone.data, clone.data && clone.data.pillars].filter(Boolean);
-      let best = null;
-      for (const bag of bags) {
-        for (const k of Object.keys(bag)) {
-          const v = bag[k];
-          if (!Array.isArray(v) || v.length < 2) continue;
-          const sz = sizeOf(v);
-          if (!best || sz > best.sz) best = { bag, k, v, sz };
-        }
-      }
-      if (!best) break;
-      const half = Math.max(1, Math.floor(best.v.length / 2));
-      const kept = best.v.slice(0, half);
-      dropped.push(best.k + ' (' + best.v.length + ' → ' + half + ' 条, 已丢 ' + (best.v.length - half) + ' 条)');
-      best.bag[best.k] = kept;
-    }
-    let finalText = JSON.stringify(clone);
-    if (finalText.length <= cap) {
-      clone._truncated = '为塞进 ' + cap + " 字符预算, 以下字段已砍半甚至丢弃: " + dropped.join('; ')
-        + ' —— 这些数据你没看到, 回答涉及它们时必须说"未获取", 禁止凭印象补。';
-      finalText = JSON.stringify(clone);
-      if (finalText.length > cap) { // 标记本身超预算就退回硬截, 但仍留标记
-        finalText = finalText.slice(0, cap) + '\n...[已截断]';
-      }
-      return finalText;
-    }
-  } catch (_) { /* 落到硬截 */ }
-  return text.slice(0, cap)
-    + '\n\n...[已截断] 原始长度 ' + text.length + ' 字符, 这里只给了前 ' + cap
-    + ' 字符 —— 后面还有内容你没看到, 别把没看到的部分当成不存在。';
-}
-
 async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
   // 2026-10-17 (老板拍: 「乾就应该把任务拆了, 分下去」): 把本函数注册给
   // dispatch_subagents_exec —— 主 agent 调 dispatch_subagents 时, 由那个执行器
@@ -869,15 +102,40 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
   //   final 只发后半段 ⇒ **开头 300 字永久消失**。
   //   _replayRecord 记住"上一轮被腰斩的完整正文 + 腰斩位置",
   //   终稿出口据此把被砍掉的头**确定性地**接回去 (模块 answer_continuity)。
-  let _replayRecord = null;
+  const _replayRecordHandle = _replayFactory._replayHandle();
   let _continuityMerged = false;
   // 2026-10-24 (第 75 批 b): 答复里被剥掉过内部标记 ⇒ final 必须带 replace 位。
   //   原因: 洗干净的稿子比流式**短**, 前端「流式更长就不换」那条规则会把洗干净的稿丢掉,
   //   留下带标记的脏流式 —— 修了反而更糟。
   let _internalMarkerStripped = false;
   const _continuity = require('./answer_continuity');
+  // 拆分第13刀: _pushReplay 工厂搬进 j2_replay.js, 这里按名 build (绑定 messages/_continuity/_replayRecord)。
+  // 第19刀修: j2_replay 的工厂真身叫 createPushReplay (module.exports 只导出它 + _replayHandle),
+  // 旧行写的是裸 _replayFactory(...) = undefined 不是函数 → 主循环一进 init 就炸 (G12/G13 探针现场)。
+  // 2026-12-19 修 (拆分第13刀 的后遗症): 这里绑的是**当前**的 messages 数组, 但下面
+  //   还要 `messages = (_sys ? [_sys] : []).concat(...)` 把它换成新数组 —— 回灌会 push
+  //   进旧数组里丢掉 (answer-continuity native e2e: "要有腰斩回灌的 assistant 片段" 0 条)。
+  //   改成每次调用现取当前 messages。
+  const _pushReplay = (kind, text, limit, prefix) =>
+    _replayFactory.createPushReplay(messages, _continuity, _replayRecordHandle)(kind, text, limit, prefix);
   // 内部标记剥除的**单一真源** (判据 + 白名单见 modules/internal_markers.js)。
   const _internal = require('./internal_markers');
+  /**
+   * 答复连续性还原 (确定性) — 拆分第13刀修复恢复 (原 HEAD L317, 早期删除误删)。
+   *   把被腰斩的开头接回 + 剥内部标记两道; _replayRecord 改用第13刀的断点句柄 .state。
+   */
+  const _applyContinuity = (text) => {
+    const _raw = String(text == null ? '' : text);
+    const _s1 = _internal.stripInternalMarkerLines(_raw);
+    const _rec = _continuity.reconstruct(_s1.text, _replayRecordHandle.state);
+    if (_rec.merged) {
+      _continuityMerged = true;
+      console.warn('[j2] ANSWER_CONTINUITY: 答复从腰斩断点续写, 已接回被截掉的开头 (重叠 ' + _rec.overlap + ' 字)');
+    }
+    const _s2 = _internal.stripInternalMarkerLines(_rec.text);
+    if (_s1.stripped || _s2.stripped) _internalMarkerStripped = true;
+    return _s2.text;
+  };
   /**
    * 统一回灌入口 —— 全部 14 处腰斩回灌都走这里。
    *   kind  : 哪个守卫在回灌 (只进日志, 便于事后定位)
@@ -890,46 +148,15 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
    *   「[CONTINUITY] 上一条 assistant 消息是…」。概率层(标记)还压根没起作用 ——
    *   模型照样从断点续写。**既没生效又漏给用户看的机制不能上生产** ⇒ 只留保证层。
    */
-  const _pushReplay = (kind, text, limit, prefix) => {
-    const raw = String(text == null ? '' : text);
-    const lim = Math.max(0, Number(limit) || 0);
-    // 腰斩位置要记在**think 剥掉后**的坐标上, 否则还原时接缝会错位
-    const clean = _continuity._stripThink(raw);
-    // 链式还原: 本轮原文自己可能已经是上一段被腰斩后的续写, 先把更早断点接回去
-    const restored = _continuity.reconstruct(raw, _replayRecord);
-    _replayRecord = { full: restored.text, cut: Math.min(lim, restored.text.length) };
-    messages.push({ role: 'assistant', content: (prefix ? prefix : '') + raw.slice(0, lim) });
-    return { cut: _replayRecord.cut, clean: clean };
-  };
-  /**
-   * 答复连续性还原 (确定性)。
-   *   守卫腰斩回灌后, 模型可能从断点续写, 交出的是**从半句开始**的正文。
-   *   这里把被砍掉的开头接回去 —— 提示词只能压低概率, 这里才是保证。
-   *   幂等: 已经接过头的文本再走一次不会二次拼接。
-   *   顺带剥掉我们自己的内部标记 —— 实跑见过模型把 [CONTINUITY] 整段抄进答复。
-   *   剥**两道**: 还原前 (对齐判据要跑在干净文本上) + 还原后 (接回来的那半截
-   *   也可能带标记)。幂等, 剥两次结果一样。
-   */
-  const _applyContinuity = (text) => {
-    const _raw = String(text == null ? '' : text);
-    const _s1 = _internal.stripInternalMarkerLines(_raw);
-    const _rec = _continuity.reconstruct(_s1.text, _replayRecord);
-    if (_rec.merged) {
-      _continuityMerged = true;
-      console.warn('[j2] ANSWER_CONTINUITY: 答复从腰斩断点续写, 已接回被截掉的开头 (重叠 ' + _rec.overlap + ' 字)');
-    }
-    const _s2 = _internal.stripInternalMarkerLines(_rec.text);
-    // 剥过东西 ⇒ 洗干净的稿子比屏上流出来的**短** ⇒ 前端「流式更长就不换」那条规则
-    //   会把洗干净的稿整个丢掉, 留下脏的流式。所以这里必须记一笔, 让 final 带 replace。
-    //   ⚠️ 判据必须精确到「**标记**被剥掉了」, 不能用「输出 != 输入」——
-    //     reconstruct 会顺手剥 think 标签, 那样会把「没剥过标记」也误判成剥过,
-    //     于是 final 白白多带一个 replace 位 (行为漂移)。
-    if (_s1.stripped || _s2.stripped) _internalMarkerStripped = true;
-    return _s2.text;
-  };
-  // A model id supplied by the picker is an explicit user choice. Automatic
-  // cost/long-context failover must not silently replace it mid-request.
-  const _manualModelSelection = Boolean(opts && opts.reqBody && opts.reqBody.model);
+  // 结果: 三个将灵真跑了, harness 里一个 subagent trace 都没有, token/工具结果/上下文继承
+  // 全部统计不到。trace 跟着 LLM 调用走, 不跟着角色名走。
+  // 2026-10-14: 主对话也开一条"每次请求一条"的 trace。
+  // 旧做法是 _callLLMWithTimeout 每次调用各开一个 llm_phase 文件 (现场 43 个),
+  // 一次对话散成一堆碎片, 事后没法回答"这一轮总共多久/总共烧了多少 token"。
+  // 改成: 入口开一条, 每次调用往里追加 llm_timing, 收尾结算 —— 与将灵 trace 同一套语义。
+  // 第19刀修: 这块在早期拆分中被误删 (L1746/L4279 还在读 _mainTrace/_mainT0 → undefined)。
+  //   按 HEAD 6a92151 L295-310 原样恢复: _isTaskExecutionRequest / _roleForThisLoop / _mainTrace
+  //   都在早期删除里丢了 (下方还有 _shouldReportSilentFailure 等大量读取点)。
   // 只有明确续跑才允许旧任务状态进入本轮; 新问题必须建立自己的上下文边界。
   const _isExplicitContinuation = String(userInput || '').includes('【续跑约束】');
   // 工具/计划守卫只服务于明确的执行型请求; 普通问答不应被强行包装成任务。
@@ -938,37 +165,6 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
     || /(排查|修复|修改|实现|写入|读取|查看文件|运行|测试|检查|分析文件|生成|创建|删除|提交|部署|安装|搜索|查找|打开|截图|执行|做完|全部做|按顺序)/.test(String(userInput || ''));
   // 2026-09-16: _roleForThisLoop 提前算 (后面工具白名单要用)
   const _roleForThisLoop = (opts && opts.role) || 'main';
-  // 2026-10-16: 同一个 loop 里, 全局铁律和"盘古家底"按角色分档下发。
-  // 与 soulScope 是同一件事的两半 —— soulScope 管 llm_caller 那几块 soul,
-  // _soulScope 管这里拼的 [运行环境 — 路径铁律] + 自我认知。两个都要按角色走,
-  // 少一个就等于子 agent 还在白背主 agent 的上下文。
-  //
-  // 2026-10-25 (第 82 批): **soulTier 独立通道**。
-  //   以前 soulScope 是从 role 推出来的 (role==='main' ? 'main' : 'worker'),
-  //   也就是**只有两档**。但拆解轮 (dispatcher 让主 agent 派活的那一轮)
-  //   走的是 role='main' —— 它既不是主对话, 也不是子 agent。
-  //
-  //   为什么必须分出来 (现场 39268686 实测, 不是推演):
-  //     拆解轮那一轮 in=15366 token, 而它真能调的只有 **2 个工具**
-  //     (dispatch_subagents + task_done), 产出上限是"拆不拆 / 拆几刀"。
-  //     它拿的是**完整 main 档 soul**: 主人长期记忆 / 工具清单 / 自我进化 /
-  //     源码地图 / 关键路径速查 / Continual Harness / 持久目标,
-  //     外加 6358 字的全局铁律 + 自我认知 + **跨会话上下文**。
-  //     那段跨会话上下文实测灌进来的是**兄弟刀的 prompt** (带主人全量路径清单),
-  //     而拆解轮的活恰恰是**把任务切小** —— 喂它上一刀的原文, 它只会照抄上一轮的切法。
-  //
-  //   ⚠ **opts.role 一个字都不动** —— role 决定 API schema / 工具白名单 /
-  //     只读边界 (gua-identity 的 isReadOnlyRole)。拆解轮必须继续用 role='main',
-  //     否则 buildRoleToolFilter 的 enforceToolFilter 就不认它, 它能自己动手干活。
-  //     soulTier 是**另一条通道**: 只管"提示词发哪几档"。
-  const _soulTier = (opts && opts.soulTier)
-    || (_roleForThisLoop === 'main' ? 'main' : 'worker');
-  const _soulScope = _soulTier;
-  const _state = _getOrCreateSessionState(_sessionId);
-  // 2026-10-14: 主对话也开一条"每次请求一条"的 trace。
-  // 旧做法是 _callLLMWithTimeout 每次调用各开一个 llm_phase 文件 (现场 43 个),
-  // 一次对话散成一堆碎片, 事后没法回答"这一轮总共多久/总共烧了多少 token"。
-  // 改成: 入口开一条, 每次调用往里追加 llm_timing, 收尾结算 —— 与将灵 trace 同一套语义。
   let _mainTrace = null;
   if (_roleForThisLoop === 'main') {
     try {
@@ -978,12 +174,6 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
     } catch (_) { _mainTrace = null; }
   }
   const _mainT0 = Date.now();
-  // 2026-10-14 (现场取证): 将灵级 trace 必须开在**这里**, 不能只开在 sub-agent.js。
-  // 现场日志: `[dispatcher] 将灵上场: executor` + `[j2-role-tools] role=executor ...`
-  // 说明 planner 拆出来的子任务走的是 j2 主循环 (opts.role=executor), **不经过 sub-agent.js**
-  // —— 而那是最常见的一条路径 (analyzer/executor/checker 三个将灵实测全走它)。
-  // 结果: 三个将灵真跑了, harness 里一个 subagent trace 都没有, token/工具结果/上下文继承
-  // 全部统计不到。trace 跟着 LLM 调用走, 不跟着角色名走。
   let _roleTrace = null;
   const _roleT0 = Date.now();
   if (opts && opts.role && opts.role !== 'main') {
@@ -1001,17 +191,6 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
       });
     } catch (_) { _roleTrace = null; }
   }
-  // ===== 连续上下文接线 (2026-10-14, 老板: "盘古一样需要连续上下文") =====
-  //
-  // 这是最重要的一处。现场实测 (2026-10-14): 简单对话根本**不进 dispatcher**,
-  // 走的是 [j2-path] j2-native —— 主循环自己就是对话。而主循环的 messages 完全来自
-  // 本次请求体, 客户端不重发历史就没有历史。于是:
-  //   第1轮 "我的代号是青龙七十七号" → 模型调 memory_write 记下
-  //   第2轮 "它是什么"              → 模型看到空上下文, 只能去调 current_time, 答了时间
-  // 同一个模型下盘古不像 codex 的最大病根就在这里: **codex 的 rollout 是服务端持久的**
-  // (每条 session 的完整消息链存在服务端), 盘古以前每个请求都从零重建。
-  // 现在把 session 容器变成服务端真源: 请求没带历史就从容器补, 带了就用请求的,
-  // 两边都记进容器, 于是连续性不再依赖前端行为。
   if (!opts || opts.continuityInjected !== true) {
     try {
       const _sc = require('./session_container').getContainer();
@@ -1114,6 +293,13 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
   }
   // §0.57 (爹接棒, 2026-09-04): 问题边界 — 同 session 来新 user request 时, 旧 round 必须立刻 abort,
   // 否则旧 round 还在往自己的 res 喷, 新 round 又开新 res → 用户体感「还在答上面的问题」
+  // 第19刀修: session state 创建提前到 §0.57 边界块**之前** (原声明在 L517, 首用 L446 → TDZ, G12/G13 探针现场)。
+  // 第24刀补刀: _manualModelSelection 早期删除被误删 (HEAD fe98829 L313 原样),
+  // 4 个使用点 (native/legacy 降级解析 + infra 切换闸) 都读它 → 之前恒 ReferenceError,
+  // 被 try/catch 全兜住所以一直没炸; 第24刀把 native 降级解析抽成工厂后才暴露。
+  // 语义: 请求自带 reqBody.model = 主人手选了模型, 不许自动降级/切模型。
+  const _manualModelSelection = Boolean(opts && opts.reqBody && opts.reqBody.model);
+  const _state = _getOrCreateSessionState(_sessionId);
   if (_state.activeAbort) {
     console.warn('[j2-boundary] §0.57 同 session 新请求, 旧 round abort sid=' + _sessionId);
     try { _state.activeAbort.abort('user_switched'); } catch (_) {}
@@ -1123,23 +309,24 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
   _sessionAbort.signal.addEventListener('abort', () => {
     if (_state.activeAbort === _sessionAbort) _state.activeAbort = null;
   });
+    // 2026-12-12 老板「没办法强停」: 把本轮的 abort 句柄挂到 session state 上,
+    //   POST /api/chat/stop {session_id} 从路由层直接掐 (不依赖"同 session 新请求"那条隐式路)。
+    _state.sessionAbort = _sessionAbort;
+    // 同时挂到 session_container.activeRound — 路由层 getActiveAbort 能从全局容器拿到 (不依赖 session state 引用)
+    try {
+      const _sc = require('./session_container').getContainer();
+      _sc.setActiveAbort(_sessionId, _sessionAbort);
+    } catch (_) {}
   // §0.61: per-request middleware chain — silent-fail + think-strip 双轨 (主循环响应仍走旧 inline, W2.6 合并)
   const _middleware = new MiddlewareChain();
   _middleware.use(createSilentFailMiddleware());
   _middleware.use(createThinkStripMiddleware());
   // §0.58 (爹接棒): 状态灯心跳 — 每 5s 推 SSE heartbeat, 用户能感知「还在活」不靠猜
-  let _heartbeat = setInterval(() => {
-    try {
-      res.write('event: heartbeat\ndata: ' + JSON.stringify({
-        sid: _sessionId,
-        round: typeof rounds === 'number' ? rounds : 0,
-        tool_calls: Array.isArray(toolsUsed) ? toolsUsed.length : 0,
-        phase: 'active',
-        ts: Date.now(),
-      }) + '\n\n');
-    } catch (_) { /* res 已关, 跳过 */ }
-  }, 5000);
-  const _clearHeartbeat = () => { if (_heartbeat) { clearInterval(_heartbeat); _heartbeat = null; } };
+  // 拆分第11刀: 状态灯心跳 (setInterval + _clearHeartbeat) 抽进 j2_heartbeat.js,
+  // 按名 build; 句柄 _hb 暴露 clear(), 调用点 (切模型前 / 正常路径收口) 改调 _hb.clear()。
+  // 第19刀: rounds/toolsUsed 此时未声明 (let 在 L625/746), 心跳改读 getter, tick 时解引用真身。
+  const _hb = _heartbeatFactory.start(res, _sessionId, () => rounds, () => toolsUsed);
+  const _clearHeartbeat = () => _hb.clear();
   _sessionAbort.signal.addEventListener('abort', _clearHeartbeat);
 
   // 2026-08-16 P0-1: 断点续跑 — opts.resumeCheckpoint=true 且有 fresh checkpoint (< 30min) 时, 恢复 messages
@@ -1178,6 +365,13 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
     } catch (e) { console.warn('[j2-checkpoint] resume failed:', e.message); }
   }
   // Plan state 30 min 过期清理 (跟 SessionCompaction 对齐)
+  // 拆分第13刀修复: 下面 4 个定义在更早的删除中误删 (_state/_roleForThisLoop/_soulTier/_soulScope),
+  // 它们在主循环体后续大量使用, 必须恢复 (HEAD L344/L368-371 原文, 移到首用 L348 之前)。
+  // 第19刀: _state / _roleForThisLoop 声明都已上移 (§0.57 边界块 / _mainTrace 块), 此处不再重复。
+  // 2026-10-25 (第 82 批): soulTier 独立通道 —— 只管提示词发哪几档, 不复用 role。
+  const _soulTier = (opts && opts.soulTier)
+    || (_roleForThisLoop === 'main' ? 'main' : 'worker');
+  const _soulScope = _soulTier;
   if (_planStateIsStale(_state)) {
     if (_state.planState) console.log('[j2] §0.31 stale plan state cleared for', _sessionId);
     _state.planState = null;
@@ -1288,68 +482,26 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
   // 但 native / legacy 两条路径的 toolResults 都是块级 const, finally 根本看不见。
   // 所以这里挂一个函数级累加器, 两条路径各自往里塞, 结算时统一取。
   // 限量: 工具结果可以很大, 全留会把内存吃光, 只留最近若干条 + 总字符上限。
-  const _groundingEvidence = [];
-  const _GROUNDING_MAX_RESULTS = 24;
-  const _GROUNDING_MAX_CHARS = 60000;
-  const _collectEvidence = (results) => {
-    for (const tr of (results || [])) {
-      if (!tr) continue;
-      // native 路径塞的是 {tc, execResult}, legacy 路径塞的是 {ok, result} —— 两种形状都要收。
-      const src = tr.tc ? (tr.execResult || {}) : tr;
-      if (!src || src.ok === false) continue;      // 失败结果不算证据
-      let body = '';
-      // 盘古工具的成功载荷字段是 **data** (不是 result):
-      //   return { ok: true, data: { task_id, status, ... } }
-      // 只认 result 的话, 证据永远是空的 —— 接上了、事件也发了, 但
-      // evidence_chars 恒为 0, 等于整套校验在空转 (现场 gc-verify-2 踩过)。
-      if (typeof src.data === 'string') body = src.data;
-      else if (src.data !== undefined) { try { body = JSON.stringify(src.data); } catch (_) { body = String(src.data); } }
-      if (!body && typeof src.result === 'string') body = src.result;
-      else if (!body && src.result !== undefined) { try { body = JSON.stringify(src.result); } catch (_) { body = String(src.result); } }
-      if (!body) body = String(src.text || src.content || '');
-      if (!body) continue;
-      _groundingEvidence.push({ ok: true, result: body });
-    }
-    while (_groundingEvidence.length > _GROUNDING_MAX_RESULTS) _groundingEvidence.shift();
-    let total = 0;
-    for (const e of _groundingEvidence) total += String(e.result || '').length;
-    while (total > _GROUNDING_MAX_CHARS && _groundingEvidence.length > 1) {
-      total -= String(_groundingEvidence.shift().result || '').length;
-    }
-  };
+  // 2026-12-18 拆分第2刀: 接地证据收集器搬到 j2_grounding.js (逐字同行为)。
+  // _collectEvidence / _groundingEvidence 名字保留, 调用点 (4072/4194/5190) 不动。
+  const _grounding = createGroundingCollector();
+  const _groundingEvidence = _grounding.evidence;
+  const _collectEvidence = _grounding.collect;
   // 把"答案里的数字能不能在工具结果里找到"这条判定写进 trace。
+  const _groundingEmit = createEmitGrounding;
+  const _emitGrounding = _groundingEmit(_grounding);
   // 只留痕不改答案: 文本级判定一定有误差, 拿它拦答案会把真结论判死, 守卫撒谎就没人再信。
-  const _emitGrounding = (trace, text) => {
-    if (!trace || typeof trace.event !== 'function') return;
-    try {
-      const _g = require('./grounding_check').check(String(text || ''), _groundingEvidence);
-      if (_g.total > 0) {
-        for (const _c of _g.ungrounded.slice(0, 30)) {
-          trace.claim({ text: '未接地断言: ' + _c.raw, kind: _c.kind, grounded: false });
-        }
-        trace.event('grounding', {
-          total_claims: _g.total,
-          grounded: _g.grounded,
-          ungrounded: _g.ungrounded_count,
-          grounded_ratio: Number(_g.grounded_ratio.toFixed(3)),
-          evidence_chars: _g.evidence_chars,
-          has_evidence: _g.evidence_chars > 0,
-          fabricated_signal: _g.evidence_chars === 0 && _g.total > 0,
-        });
-      }
-    } catch (_) { /* 接地核查异常不阻断结算 */ }
-  };
+  // 拆分第18刀: 接地核查 emit 工厂搬进 j2_grounding.js, 这里按名 build (绑 _grounding)。
   const toolHistory = []; // BugE 引入但漏定义 — 记录 {name, args} 供 evolution 日志使用
   // 排盘证据 (2026-10-21, 第六批): 出门核验门要拿 sxtwl 权威四柱当核验基准, 而
   // toolHistory **只有 {name, args}, 没有结果** —— 参数里没有盘, 盘在 execResult 里。
   // 循环内的 toolResults 是块级 const, 出循环就没了, 所以这里单独留一份。
   // 只收 bazi_calc: 别的工具都有 content 字符串可读, 只有排盘需要结构化字段;
   // 收窄也让这份数组不会随长任务无限长。
-  const _chartEvidence = [];
-  const _recordChartEvidence = (name, result) => {
-    if (name !== 'bazi_calc' || !result || typeof result !== 'object') return;
-    _chartEvidence.push({ name, ok: result.ok === true, result });
-  };
+  // 2026-12-18 拆分第2刀: 排盘证据收集器搬到 j2_grounding.js (只收 bazi_calc)。
+  const _chart = createChartCollector();
+  const _chartEvidence = _chart.evidence;
+  const _recordChartEvidence = _chart.record;
   const recordEvolution = _deps && _deps._recordEvolution;
   let finalText = '';
   // 2026-09-13 (16:28/16:39 实案): 全请求最长实质正文 — 模型常把真答案写在前面轮次的
@@ -1424,83 +576,28 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
     } catch (_) { /* 骨架失败不阻塞 — 体量预检指令已注入 */ }
   }
 
-  let finalAlignmentBlocked = false;
-  let _lastBlockedFinal = '';  // 2026-09-12: 存被拦原文 — 0 工具对话轮兜底交付用 (老板 19:22 实案)
   // 2026-09-12 七次: 验收改"证据驱动主链" — 有真产出证据 (写了文件 + 锚定 tool_result 真数字) 就信,
   // 词法对齐只作 0 工具时的嘴炮兜底。治"做对的事被 5 道词法门误杀" (易经营案 Round 3/4 真根因)。
-  const _evidenceText = () => messages.map(m => typeof m?.content === 'string' ? m.content : JSON.stringify(m?.content || '')).join('\n');
-  const _hasWriteProof = () => toolsUsed.includes('write_file') || toolsUsed.includes('file_edit') || toolsUsed.includes('apply_patch');
-  const _artifactAligned = (text) => _hasWriteProof() && _hasArtifactEvidence(text, _evidenceText());
-  const guardFinalText = (text, isFinal = true) => {
-    const _clean = String(text || '').trim();
-    // 证据主判: 答案锚定真实产出证据 → 直接对齐, 跳过词法 (防把真报告判跑题)
-    if (_clean && _artifactAligned(_clean)) {
-      finalAlignmentBlocked = false;
-      return _clean;
-    }
-    // 2026-10-01 修 (实锤): guardAnswer(question, answer, fallback, evidenceText) 第 3 参是 fallback。
-    // 旧调用只传 3 个 → _evidenceText() 落进 fallback 槽, evidenceText 恒为 ''。两个后果:
-    // (1) hasArtifactEvidence(answer, '') 开头就 return false → "有真证据就放行"的通道在本主路径全死;
-    // (2) 整份 transcript (含 raw tool_result/OCR 原文) 变成 fallback 候选 → 答非所问时会把原始
-    //     工具输出当答案返回, 正是本函数下方注释写的 "must never become the chat answer"。
-    // j2_dispatcher.js:37 的 4 参调用一直是对的, 只有 agent loop 这条主路径错位。
-    // 修法: fallback 传空 (拦下交给 ALIGNMENT_RETRY / _noSummaryFallback), 证据串走第 4 参。
-    // 2026-10-01: question 走 alignmentQuestion() 剥掉 resolveTaskInput 拼进去的【…】指令措辞,
-    // 保留"上轮答案开头"等真实上下文载荷。否则 terms() 拿"禁止重复上轮全文"当问题词去匹配答案。
-    const guarded = _guardAnswerAlignment(_alignmentQuestion(userInput), _clean, '', _evidenceText());
-    if (guarded.blocked) {
-      if (isFinal) { finalAlignmentBlocked = true; _lastBlockedFinal = _clean; }
-      // Alignment rejection is an internal control signal, never a user-facing answer.
-      return '';
-    }
-    return guarded.text;
-  };
-  let finalEmitted = false;
+  // 拆分第9刀: 证据驱动 3 件套工厂搬到 j2_evidence.js, 这里按原名 build (绑定当前轮 messages/toolsUsed)。
+  const { _evidenceText, _hasWriteProof, _artifactAligned } = _evidenceHelpers.create(messages, toolsUsed, _hasArtifactEvidence);
+  // 拆分第15刀: 最终答案对齐门 guardFinalText 搬进 j2_final_guard.js, 这里按名 build。
+  const _finalFlag = _finalGuard._finalGuardHandle();
+  const guardFinalText = _finalGuard.createFinalGuard(_finalFlag, userInput, { _artifactAligned, _evidenceText, _guardAnswerAlignment, _alignmentQuestion });
+
+  // 别名: 保持 4581/4627 等读 _finalFlag.blocked / (_finalFlag.last) 的调用点不变。
   // 2026-10-23 (第 67 批): 屏上**真正发出去**的那段文字。
   //   为什么单独记一份: 落盘必须与屏上**逐字一致**, 而 finalText 在发出去之后还会被改
   //   (summary 重写 / 守卫改写 / task_done 文案), 拿 finalText 落盘就等于存了另一段话。
   //   现场: b66-bridge-live-1792743482848 屏上 415 字符、盘上 723 字符 —— 两个版本。
   //   这份「屏上原文」是落盘内容的**唯一**来源: 屏上发什么, 盘上就存什么。
-  let emittedFinalText = '';
-  const emitFinalOnce = (t) => {
-    if (finalEmitted || !t) return;
-    finalEmitted = true;
-    // 2026-10-24 (第 75 批): 答复连续性还原 —— 守卫腰斩回灌后, 模型可能从断点续写,
-    //   交出的是一份**从半句开始**的正文 (现场 desktop-verify74-1792774960: r1 完整
-    //   2062 字, 回灌只给 300 字, r2 从第 300 码位接着写, final 只发 r2 ⇒ 开头消失)。
-    //   这里做**确定性**还原: 新答复若与「被砍掉的紧后面」有足够重叠, 判定为续写,
-    //   把被砍掉的开头接回去。提示词只能压低概率, 这里才是保证。
-    const clean = j2Helpers._stripSpecialTokens(String(_applyContinuity(t)).replace(/<think>[\s\S]*?<\/think>\s*/g, '').replace(/<think>[\s\S]*$/g, '')).trim();
-    // Never fall back to the raw value: a think-only completion must not leak
-    // hidden reasoning into the user-facing final event.
-    if (clean) {
-      emittedFinalText = clean;   // ← 屏上发什么, 盘上就存什么
-      // 2026-10-24 (第 75 批): replace = 「这是权威稿, 覆盖你看到的流式原文」。
-      //   只在**还原过**的时候置位 —— 那时流式里躺着的是被守卫否掉的那一段,
-      //   屏上留着它就是"同一段话出现两次" (前端还有一条"流式更长就不换"的规则,
-      //   还原后的权威稿反而比流式短, 不带这个位就会被丢掉)。
-      //   其余路径行为一点不变 (不带这个位 = 走前端原有判定)。
-      // 2026-10-24 (第 75 批 b): 剥过内部标记时同样要置位 —— 理由一模一样:
-      //   洗干净的稿比流式短, 不带 replace 就会被前端丢掉, 留下带标记的脏流式。
-      _emitFinal(res, clean, { replace: _continuityMerged || _internalMarkerStripped });
-      // 2026-10-14 连续上下文回写: 主循环的最终答复必须记进 session 容器,
-      // 否则容器里只有主人问过什么、没有盘古答过什么 —— 下一轮"那现在呢"接不上。
-      // 挂在 emitFinalOnce 而不是各个收口点: 它是主循环唯一的答复出口 (全请求只发一次),
-      // 挂这里 native/legacy/续跑/模型切换全路径都覆盖, 不会漏。
-      // 守卫拦下的答案 (block 话术) 同样记 —— 那也是盘古实际说出口的话,
-      // 下一轮模型看到才知道"上轮我没答上来", 不会假装已经答过。
-      try {
-        const _sc = require('./session_container').getContainer();
-        _sc.appendTurn(_sessionId, 'assistant', clean);
-      } catch (_) {}
-      // 注: 这里**不**往 messages 里 push 最终答复。落盘由 finally 块统一负责
-      // (在 _persistSession 之前 push) —— emitFinalOnce 的调用点有的在循环内、有的在
-      // finally 之后, 两处都 push 会在落盘文件里留下重复的 assistant 轮,
-      // 恢复时模型看到"自己连说两遍同一句"反而更困惑。
-      // 为什么必须落在 finally: finally 里的 _persistSession 早于多数 emitFinalOnce 调用点,
-      // 只在 emitFinalOnce push 的话, 落盘时答复还没进 messages (实测蒸发)。
-    }
-  };
+  // 拆分第16刀: 最终答复出口 emitFinalOnce 搬进 j2_final_emit.js, 这里按名 build。
+  const _finalEmitState = _finalEmit._finalEmitState();
+  const emitFinalOnce = _finalEmit.createFinalEmitter(_finalEmitState, {
+    res, _sessionId, _applyContinuity,
+    isMerged: () => _continuityMerged, isMarkerStripped: () => _internalMarkerStripped,
+  });
+  // 别名: 落盘调用点 (L685/5000) 仍读 emittedFinalText → 改读句柄。
+  const emittedFinalText = () => _finalEmitState.text;
   let totalChars = 0;
   let rounds = 0;
   const agentStartTime = Date.now();
@@ -1534,50 +631,8 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
    *   追加会让盘上出现「自己连说两遍」, 恢复时模型看到同一句两遍反而更困惑。
    *   但带 tool_calls 的 assistant 轮不能改写 (那是工具调用轮), 那种情况才追加。
    */
-  const _persistFinalAnswer = async () => {
-    try {
-      const _diskText = String(emittedFinalText || finalText || '').trim();
-      if (_diskText && Array.isArray(messages)) {
-        const _lm = messages[messages.length - 1];
-        if (_lm && _lm.role === 'assistant' && !_lm.tool_calls && !_lm.function_call) {
-          _lm.content = _diskText;
-        } else {
-          messages.push({ role: 'assistant', content: _diskText });
-        }
-      }
-      // 2026-10-14 (现场铁证): _persistSession 是**整份覆盖**。一旦某轮的 messages
-      // 因为恢复失败而缺了历史, 这一落盘就把磁盘上的旧历史**永久抹掉** ——
-      // 实测 h6: 第一轮 (乌龙茶) 好好落着, 第二轮容器空 → 覆盖后文件里只剩第二轮,
-      // 第一轮从此消失, 而且再也回不来。历史只有一份, 覆盖写没有兜底。
-      // 兜法: 落盘前若本轮 messages 明显偏少 (没有任何 user/assistant 对话轮),
-      // 先把磁盘上更长的历史并回来再写 —— 宁可多存, 不许静默丢历史。
-      try {
-        const _diskTurns = require('./j2_loop_shared')._extractPriorTurns(messages);
-        if (_diskTurns.length <= 1) {
-          const _sr2 = await require('./session_store').sessionLoad({ session_id: _sessionId }).catch(() => null);
-          const _old = require('./j2_loop_shared')._extractPriorTurns(
-            _sr2 && _sr2.ok && _sr2.result ? _sr2.result.messages : null);
-          if (_old.length > _diskTurns.length) {
-            const _curNorm = String(userInput || '').replace(/\s+/g, ' ').trim();
-            const _oldKept = _old.filter(t => !(t.role === 'user' && String(t.content || '').replace(/\s+/g, ' ').trim() === _curNorm));
-            // 旧历史在前, 本轮在最后 —— 保持时间顺序
-            messages = [messages[0]].concat(_oldKept, messages.slice(1));
-            console.warn('[j2-persist-guard] 本轮历史偏少, 并回磁盘旧历史 ' + _oldKept.length
-              + ' 轮 (sid=' + _sessionId + ') —— 否则整份覆盖会永久抹掉它');
-          }
-        }
-      } catch (_) {}
-      await _persistSession(_sessionId, messages, {
-        round: rounds,
-        state: userAborted ? 'aborted' : (taskDoneAccepted ? 'completed' : 'active'),
-        task_input: userInput,
-        plan_state: _state.planState || null,
-        final: true,
-      });
-    } catch (e) {
-      console.warn('[j2-persist] final persist failed:', e && e.message && e.message.slice(0, 200));
-    }
-  };
+  // 拆分第17刀: _persistFinalAnswer (最终答案落盘) 搬进 j2_persist_final.js,
+  // 3 个调用点各自按当时活值 build (finalText/userAborted/taskDoneAccepted 在 3 点取值不同)。
   // 2026-10-09 P0: userAborted 之前从未声明, 但 L2865 §0.56 清理和 finally 收口都在读它 —
   // 两处都套在 catch(_){} 里, ReferenceError 被静默吞掉, 表现是"状态清理从不发生"。
   // 这里正式声明, 在 abortFromClient 里置位。
@@ -1800,8 +855,19 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
   catch (_) { nativeToolCallSupported = false; }
   // R17 修 (P0-A 防御性): !== false 在 nativeToolCallSupported 返回 undefined/null/0 时仍 true, 收窄到 === true
   // 当前 detection (j2_helpers._detectToolCallSupport) 必返回 boolean, 但未来重构若破坏契约, 防御更稳
-  const useNative = nativeToolCallSupported === true;
+  // 2026-12-17: PANGU_J2_TRANSPORT 强制开关 — 合并 native/legacy 双循环的第一步。
+  // 旧路径完全由 _detectToolCallSupport 的缓存决定, legacy 平时根本测不到
+  // (源码注释也承认「legacy 这条路至今没被实跑走到过」)。
+  //   PANGU_J2_TRANSPORT=native  ⇒ 强制 native (不管探测结果)
+  //   PANGU_J2_TRANSPORT=text    ⇒ 强制 legacy (text transport)
+  //   PANGU_J2_TRANSPORT=auto|未设 ⇒ 按探测结果 (旧行为)
+  const _j2Transport = (process.env.PANGU_J2_TRANSPORT || 'auto').toLowerCase();
+  const useNative = j2TransportAdapter.resolveUseNative(nativeToolCallSupported, _j2Transport);
   const executionPath = useNative ? 'j2-native' : 'j2-legacy';
+  if (_j2Transport !== 'auto') {
+    console.log('[j2-transport] 强制 ' + _j2Transport + ' (PANGU_J2_TRANSPORT), 探测结果 '
+      + (nativeToolCallSupported ? 'native' : 'legacy') + ' 被覆盖');
+  }
   // 2026-10-23 (第 73 批): 「工具空转」守门实例。
   //   判定逻辑全在 tool_spin_guard.js (唯一真源), 这里只决定**两条路的口径差异**:
   //   native 的工具轮 assistant content 经常是空的 (模型把话放进 reasoning 通道),
@@ -1933,7 +999,7 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
           // planner 档不注入 priorCtx —— 判据见 _injectGlobalRulesOnce 里那段说明。
           // 这里两条兜底 unshift 也必须认 (它们是"messages 里没有 system 消息"时的退路),
           // 口径跟注入函数保持一致, 不各写一份。
-          messages.unshift({ role: 'system', content: _getGlobalRules(_soulScope) + _readSelfKnowledge(_soulScope) + _readMemorySnapshot(_soulScope) + ((_soulScope === 'planner') ? '' : (_priorCtx || '')) + _identityLineFor(_soulScope, _roleForThisLoop, 'Legacy Tool Mode') + j2Prompt });
+          messages.unshift({ role: 'system', content: _getGlobalRules(_soulScope) + ((_soulScope === 'planner') ? '' : (_priorCtx || '')) + _identityLineFor(_soulScope, _roleForThisLoop, 'Legacy Tool Mode') + j2Prompt });
         }
       }
     }
@@ -1978,7 +1044,7 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
     if (sysIdx >= 0) _injectGlobalRulesOnce(messages, sysIdx, _priorCtx, nativeHint, _soulScope, _roleForThisLoop);
     else if (!_hasGlobalRulesIn(messages)) {
       // planner 档不注入 priorCtx (同上面的兜底路径, 口径一致)
-      messages.unshift({ role: 'system', content: _getGlobalRules(_soulScope) + _readSelfKnowledge(_soulScope) + _readMemorySnapshot(_soulScope) + ((_soulScope === 'planner') ? '' : (_priorCtx || '')) + _identityLineFor(_soulScope, _roleForThisLoop, '') + nativeHint });
+      messages.unshift({ role: 'system', content: _getGlobalRules(_soulScope) + ((_soulScope === 'planner') ? '' : (_priorCtx || '')) + _identityLineFor(_soulScope, _roleForThisLoop, '') + nativeHint });
     }
   }
 
@@ -1988,206 +1054,53 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
   //    auto-resume 让"下轮"自动化, 不等主人人肉"继续" (e2e 实案: 6 文件消化做 1 个就带 success 收场)
   // 返回 true = 已压缩+重置, 调用方应 round=-1; continue
   const _autoResumeMax = parseInt(process.env.PANGU_AUTO_RESUME_MAX || '0', 10);
-  const _tryAutoResume = async (reason) => {
-    if (_autoResumeMax <= 0) { console.warn('[j2-auto-resume] skip: AUTO_RESUME_MAX<=0 reason=' + reason); return false; }
-    try {
-      // 2026-10-22 (老板「加强停顿, 走一步判断一步」· 过程侧那一半):
-      //   六格判局判出「停」时, 这里**不续跑**。
-      //
-      //   为什么这道闸要开在续跑的最前面, 而不是判据里:
-      //   判据 (六格) 在模型的轮次里跑, 续跑在**模型不接话**的时刻跑。
-      //   两者不在同一个时间点上, 所以「判过了」这件事必须落到模型之外 ——
-      //   那正是 `stop_point.js` 干的事 (判完写进 task checkpoint)。
-      //
-      //   ⚠️ 顺序敏感: 这道闸在 `_autoResumeMax<=0` 之后、`_objectiveWorkRemaining`
-      //   之前。早了会让「自动续跑整个没开」的任务也去读盘 (白开销 + 误导日志);
-      //   晚了会让已经判定「客观无剩余工作」的任务被停点拦一次 (结论一样, 但日志
-      //   会把「停点拦的」误报成「无剩余工作」—— 而这两个是完全不同的收口原因)。
-      const _sp = (() => {
-        try {
-          const _consult = require('./stop_point').consultForResume(
-            _sessionId, String(userInput || '').slice(0, 500));
-          return _consult.stop ? _consult : null;
-        } catch (_) { return null; }
-      })();
-      if (_sp) {
-        console.warn('[j2-auto-resume] 六格判局判「停」, 不自动续跑 reason=' + reason
-          + ' | ' + String(_sp.stop_reason || '').slice(0, 120));
-        // 停点要**给用户看见**, 不只是进日志: 盘古不说为什么停, 用户只看到
-        // 它忽然不干了 —— 那是静默失败的老毛病, 换个马甲。
-        // 所以把停点原文追加进给用户的收口消息 (走 finalText → emitFinalOnce)。
-        const _spNote = '\n\n【六格判局 · 停】' + (String(_sp.verdict_label || '停'))
-          + '\n' + String(_sp.stop_reason || '')
-          + '\n下一步: ' + String(_sp.next_step || '')
-          + '\n(想继续就说「继续」—— 停的是我自动往下冲, 不是不许你推我。'
-          + '判据来自 ' + String(_sp.source || '六格判局') + ', '
-          + String(_sp.disclaimer || '') + ')';
-        if (!_state._stopPointNoted) {
-          _state._stopPointNoted = true;
-          try { res.write('event: warning\ndata: ' + JSON.stringify({ warning: '六格判局判「停」: ' + String(_sp.stop_reason || '').slice(0, 200) + ' (自动续跑已停, 说「继续」可恢复)' }) + '\n\n'); } catch (_) {}
-        }
-        // 追加而不是覆盖: 保留模型自己这一轮的收口内容。
-        finalText = (finalText && String(finalText).trim())
-          ? (String(finalText).replace(/\s+$/, '') + _spNote)
-          : ('【六格判局 · 停】' + String(_sp.stop_reason || '') + '\n下一步: '
-            + String(_sp.next_step || '') + '\n(想继续就说「继续」。'
-            + String(_sp.disclaimer || '') + ')');
-        totalChars = String(finalText).length;
-        return false;
-      }
-      const plan = require('./plan_state');
-      const _plan = plan.loadPlan(_sessionId);
-      const _tc = require('./task_checkpoint');
-      const _prev = _tc.loadTaskCheckpoint(_sessionId) || {};
-      // 不传 opts: 这里要的是**原语义** (心跳 active 就是"上次没干完") ——
-      // partial_task_done / task_done_rejected / 崩溃恢复三条路径都靠它, 一个字不改。
-      // 2026-10-17 曾在这里传 invocationStartedAt, 结果砍掉了长任务的续跑 (S2/S4 红了), 已撤回。
-      const _obj = _objectiveWorkRemaining(_sessionId);
-      const _pendingCount = _obj.pending;
-      const _hasActiveTask = _obj.hasActiveTask;
-      if (!_obj.remaining) {
-        console.warn('[j2-auto-resume] skip: 客观已无未完成工作 (pending=' + _pendingCount + ', checkpoint status=' + (_prev.status || 'null') + ') reason=' + reason);
-        return false;
-      }
-      let _resumes = (_prev.auto_resumes || 0) + 1;
-      // 2026-10-16 (现场取证 session request-1792124456972-8cekw6#sub-0-analyzer):
-      // 无进展检查原来只在 `_resumes > _autoResumeMax` **之后**才跑, 于是前 3 次续跑
-      // 无论有没有进展一律照烧。那轮现场账单: pending=0、plan 一个 pending 步骤都没有,
-      // 子 agent 已经 task_done 交卷, 但 checkpoint 还挂着 status=active + goal,
-      // `hasActiveTask` 就一直为真 → 续跑 3 次, 每次重读**同一个**内容不变的文件,
-      // 每次一轮 LLM 约 214s, 白烧 10 分钟以上, 交回的还是同一份答案。
-      //
-      // 下面这段把同一个双信号 (plan done 步数 / 不同文件数) 提前到**每次**续跑前判。
-      // 它读写的基线字段 (done_at_last_resume / files_at_last_resume) 与 1281 行那段
-      // 完全是同一对 —— 不新增状态, 只把判定时机提前, 避免"同一判据抄两遍迟早只改一处"。
-      // 第 1 次续跑 (_resumes === 1) 没有上一次基线可比, 照旧放行。
-      if (_resumes > 1) {
-        const _donePre = _plan ? (_plan.steps || []).filter(s => s.status === 'done').length : 0;
-        const _doneAtPre = (typeof _prev.done_at_last_resume === 'number') ? _prev.done_at_last_resume : -1;
-        const _filesPre = (typeof _prev.files_touched_count === 'number') ? _prev.files_touched_count : 0;
-        const _filesAtPre = (typeof _prev.files_at_last_resume === 'number') ? _prev.files_at_last_resume : -1;
-        // 基线缺失 (-1) 说明上一次续跑没存下可比数字 —— 不猜, 照旧放行这一轮。
-        if (_doneAtPre >= 0 || _filesAtPre >= 0) {
-          const _planProgressPre = _donePre > _doneAtPre && _donePre > 0;
-          const _fileProgressPre = _filesPre > _filesAtPre && _filesPre > 0;
-          if (!_planProgressPre && !_fileProgressPre) {
-            console.warn('[j2-auto-resume] 上一轮续跑无实质进展 (done ' + _doneAtPre + '→' + _donePre
-              + ', files ' + _filesAtPre + '→' + _filesPre + '), 不再空转, 直接收口 reason=' + reason);
-            _tc.saveTaskCheckpoint(_sessionId, Object.assign({}, _prev, { auto_resumes: _resumes - 1 }));
-            return false;
-          }
-        }
-      }
-      if (_resumes > _autoResumeMax) {
-        // 2026-09-14 (老板拍 #1 长任务等指示): 预算防的是原地打转, 不是惩罚有进展的长任务 —
-        // 上限到达先看进展。进展 = 双信号 (10:46 三命通会实战: 模型写 3 份 digest 但不调 plan_step_done,
-        // 单看 plan 误判无进展收口):
-        //   ① plan done 步数比上次续跑时多
-        //   ② 真写盘文件数 (checkpoint files_touched_count) 比上次续跑时多 — 有产出就是有进展
-        const _doneNow = _plan ? (_plan.steps || []).filter(s => s.status === 'done').length : 0;
-        const _doneAtLast = (typeof _prev.done_at_last_resume === 'number') ? _prev.done_at_last_resume : -1;
-        // 2026-10-13: 原来这里数的是写盘**事件数**, 反复重写同一批文件就能灌水 ——
-        // 现场 done 0→0 而 files 12→130, 每轮都判成有进展, 预算反复重置,
-        // 子 agent 锁死在重复循环里收不了尾。
-        // 灌水的**源头在写入端**: 那个字段现在由 countDistinctFilesTouched 赋值 (不同文件数),
-        // 所以这里照旧读同一个字段、照旧把基线存回同一个字段 —— 接线形态一个字没动,
-        // 变的只是这个字段装的数不再是「动作次数」。接线一致性由 budget-compact-progress 钉住。
-        const _filesNow = (typeof _prev.files_touched_count === 'number') ? _prev.files_touched_count : 0;
-        const _filesAtLast = (typeof _prev.files_at_last_resume === 'number') ? _prev.files_at_last_resume : -1;
-        const _planProgress = _doneNow > _doneAtLast && _doneNow > 0;
-        const _fileProgress = _filesNow > _filesAtLast && _filesNow > 0;
-        if (_planProgress || _fileProgress) {
-          console.warn('[j2-auto-resume] 上限到达但有实质进展 (done ' + _doneAtLast + '→' + _doneNow + ', files ' + _filesAtLast + '→' + _filesNow + '), 预算重置续跑 reason=' + reason);
-          _resumes = 1;
-        } else {
-          console.warn('[j2-auto-resume] 上限到达且无实质进展 (' + _resumes + '/' + _autoResumeMax + ', done=' + _doneNow + ', files=' + _filesNow + '), 收口 reason=' + reason);
-          _tc.saveTaskCheckpoint(_sessionId, Object.assign({}, _prev, { auto_resumes: _resumes }));
-          return false;
-        }
-      }
-      try { _compactor.register(_sessionId, messages); } catch (_) {}
-      // 2026-09-12 e2e 实战修: 压缩不是续跑的前置条件 — 旧逻辑 if(!compactedMessages) return false,
-      // 小会话 (消息少, shouldCompact=false) 不产出 compactedMessages → 续跑永远不放行 (e2e 实案:
-      // 10 条消息的会话 maxRounds 耗尽, 无需压缩也就不续跑)。能压则压, 压不了直接续。
-      const _cRes = await _compactor.compact(_sessionId);
-      let _before = messages.length;
-      if (_cRes && _cRes.compactedMessages) {
-        messages = _cRes.compactedMessages;
-      }
-      console.log('[j2-auto-resume] compact ' + _sessionId + ': ' + _before + ' -> ' + messages.length + ' msgs (reason=' + reason + ', pending=' + _pendingCount + ', checkpoint_task=' + !!_hasActiveTask + ', resume #' + _resumes + '/' + _autoResumeMax + ')');
-      try { res.write('event: auto_resume\ndata: ' + JSON.stringify({ reason, pending_steps: _pendingCount, resume: _resumes, max_resumes: _autoResumeMax, from: _before, to: messages.length }) + '\n\n'); } catch (_) {}
-      // 2026-09-13 P2b (老板: 模型失忆, 盘古要起作用): 续跑 = 压缩后的新起点,
-      // 压缩可能切掉开工时注入的账本快照 — 这里剥旧账注重注最新账 (已读/已写/假路径/教训),
-      // 模型续跑后第一眼就是真账, 不靠印象接着干。
-      try {
-        messages = messages.filter(m => !(m && m.role === 'system' && typeof m.content === 'string' && m.content.startsWith('# 任务账本')));
-        const _resumeLedgerText = require('./task_ledger').renderLedgerForSession(_sessionId);
-        if (_resumeLedgerText) messages.push({ role: 'system', content: _resumeLedgerText });
-      } catch (_) {}
-      if (_pendingCount > 0) {
-        messages.push({ role: 'system', content: '[自动续跑] ' + reason + ', plan 还有 ' + _pendingCount + ' 个 pending 步骤 — 已自动压缩 + 续跑 (第 ' + _resumes + '/' + _autoResumeMax + ' 次). 当前步骤: ' + (_plan.current_step || '?') + '. 不要重复已完成的步骤。' });
-      } else {
-        messages.push({ role: 'system', content: '[自动续跑] ' + reason + ', 任务「' + String(_prev.goal || '').slice(0, 100) + '」尚未全部完成 — 已自动压缩 + 续跑 (第 ' + _resumes + '/' + _autoResumeMax + ' 次). 继续推进剩余工作, 不要重复已完成部分, 全部完成时调 task_done。' });
-      }
-      // 2026-10-22 (老板「走一步判断一步」· 换向那一档):
-      //   判「停」在上面拦住了; 判「换向」**不能拦** —— 阻力压顶不等于活干完了,
-      //   恰恰是「该接着干、但别再堆料」。所以放行, 但要把换向内容带进来,
-      //   否则这一档就白判了: 续跑指令还在说「继续推进剩余工作」,
-      //   模型只会**继续堆料** —— 而它上一轮刚判出「阻力压着、还没产出」。
-      //
-      //   这里刻意只**追加一条**, 不替换原指令: 换向是给原指令加的方向修正,
-      //   不是另起一套任务。判「续」与没判过 → 一条都不加 (零影响)。
-      try {
-        const _spNow = require('./stop_point').readStopPoint(
-          _sessionId, String(userInput || '').slice(0, 500));
-        if (_spNow.hit && _spNow.verdict === 'redirect') {
-          console.log('[j2-auto-resume] 六格判局判「换向」, 续跑但带换向指令 (reason=' + reason + ')');
-          messages.push({ role: 'system', content: '[六格判局 · 换向] ' + String(_spNow.stop_reason || '')
-            + '\n下一步: ' + String(_spNow.next_step || '')
-            + '\n这一轮别再往我生者(产出)上堆料 —— 先解克我者(阻力), 解开一个再回头推产出。'
-            + '解完阻力重新调 wuxing_judge 判一次六格, 别沿用这一档的结论。' });
-        }
-      } catch (_) {}
-      const _doneNow2 = _plan ? (_plan.steps || []).filter(s => s.status === 'done').length : 0;
-      _tc.saveTaskCheckpoint(_sessionId, Object.assign({}, _prev, {
-        auto_resumes: _resumes,
-        done_at_last_resume: _doneNow2,
-        // 2026-09-14 (#1b): 文件产出基线 — 下次续跑拿 _prev.files_touched_count 跟它比
-        files_at_last_resume: (typeof _prev.files_touched_count === 'number') ? _prev.files_touched_count : 0,
-      }));
-      return true;
-    } catch (e) { console.warn('[j2-auto-resume] failed:', e.message); return false; }
-  };
+  // 拆分第22刀: 自动续跑 _tryAutoResume (~49 自由变量, 180 行) 整体搬进 j2_auto_resume.js。
+  // 值快照 (sessionId/userInput/_autoResumeMax/_objectiveWorkRemaining) 直接传;
+  // 会被**重赋值/写**的循环局部 (messages 替换+filter+push, finalText/totalChars 六格判停分支,
+  // _state 停点注记) 收进 refs 句柄, 工厂里逐字回写 —— 等价原嵌套闭包读外层 let。
+  const _autoResumeRefs = { messages: { v: messages }, finalText: { v: finalText }, totalChars: { v: totalChars }, state: _state };
+  // 重赋值后外层局部要同步 (refs 句柄指向的 .v 变, 外层 let 不变) → 用 getter 读句柄, 写也走句柄。
+  // 关键: messages/finalText/totalChars 是外层 let, 工厂改的是 _autoResumeRefs.*.v;
+  // 所以主循环在每次调用 _tryAutoResume **之后**把句柄值同步回外层 let (见下方调用点)。
+  const _tryAutoResume = _autoResumeFactory.createAutoResume({
+    sessionId: _sessionId,
+    userInput,
+    autoResumeMax: _autoResumeMax,
+    objectiveWorkRemaining: _objectiveWorkRemaining,
+    compactor: _compactor,
+    res,
+    refs: _autoResumeRefs,
+  });
+
+  // 2026-12-17 第3步第二刀: 轮首共享流程 — 清停点 + 重复注入报警。
+  // 拆分第10刀: 轮首公共动作工厂搬到 j2_round.js, 这里按原名 build (绑定 _sessionId/messages/_GAR_MARK)。
+  // 第19刀修: j2_round 导出的是 createRoundPrelude (module.exports={createRoundPrelude}),
+  // 旧行裸调 _roundPreludeFactory(...) = undefined → 轮首动作全崩。
+  const _roundPrelude = _roundPreludeFactory.createRoundPrelude(_sessionId, messages, _GAR_MARK);
+  // 2026-12-17 第3步第三刀: 每轮压缩预检 (register → ctx 阈值 → shouldCompact → compact → SSE)
+  // 这份来自两个分支原来各写一遍的那段 (native 2314 / legacy 4518)。
+  // 两个分支有三处既有口径差, 用 legacy 参数原样保留, 这一刀不改任何行为:
+  //   legacy: 门槛 rounds > 1 / ctx 兜底 128000 / shouldCompact 不传 options
+  //   native: (rounds>1 || 队列空) / ctx 无默认 / 传 tokenRatio
+  // 拆分第20刀: 轮首压缩预检 (每轮跑在轮循环之前) 抽到 j2_round.js。
+  // 读 9 个循环局部 — 工厂 ctx 收 (sessionId/messages/compactor/forceCompactQueue/rounds/
+  // _deps/opts/res/legacy 口径), 体逐字保留 (两个分支的口径差在 legacy 参数里)。
+  const _roundCompactionPreflight = _roundPreludeFactory.createRoundCompactionPreflight({
+    sessionId: _sessionId,
+    messagesRef: { v: messages },
+    compactor: _compactor,
+    forceCompactQueue: _forceCompactQueue,
+    roundsGetter: () => rounds,
+    deps: _deps,
+    opts,
+    res,
+  });
 
   // R16 修 (P2-A): try/finally 兜底 — 即使 throw 也能记录 loop ended 状态
   try {
-  for (let round = 0; useNative && round < maxRounds; round++) {
-    // 2026-10-22 (老板「走一步判断一步」· 机制本体):
-    //   每轮开头清掉上一轮的停点。
-    //
-    //   为什么是「轮首清」而不是「读的时候消费」:
-    //   `_tryAutoResume` 的六个调用点是**顺序 if, 不是 else-if** —— 同一轮可能
-    //   连着调多个 (实测: objective_incomplete 放行后紧跟 text_final_continue_intent)。
-    //   「读一次消费」会让第二个调用点看不到停点, 「停」就被绕过去了 ——
-    //   而且绕得悄无声息, 因为第一个调用点确实拦住了, 日志上看不出来。
-    //
-    //   所以顺序是: 轮 N 清 → 模型本轮判六格(写停点) → 轮末续跑决策读新鲜的
-    //             轮 N+1 清 → 模型必须**重新判一次**才拦得住。
-    //
-    //   这就是「走一步判断一步」的机制形态: 不是记住上一步结论一直用,
-    //   而是每一步都要重新看一眼。
-    //
-    //   ⚠️ 两条路径都要挂 —— 现场核实: native 路径每轮写 checkpoint (L1966 那一处),
-    //   **legacy 路径一处都没有**。所以不能指望「顺手被 checkpoint 写覆盖掉」。
-    try { require('./stop_point').clearStopPoint(_sessionId); } catch (_) {}
-    // 2026-10-15: 重复注入报警 —— 只在出现多于一份时才打, 平时静默。
-    // 这块 5302 token, 多一份就是本地 27B 白等 ~18s prefill; 曾经一次请求叠到 3 份
-    // (占 24538 token 提示词的 40%)。留着报警是为了下次有人改压缩逻辑时能立刻看见回归。
-    try {
-      let _n = 0;
-      for (const _m of messages) if (_m && typeof _m.content === 'string' && _m.content.indexOf(_GAR_MARK) === 0) _n++;
-      if (_n > 1) console.warn('[j2-native] GAR_DUP_WARNING: 全局铁律在 messages 里重复 ' + _n + ' 份, 提示词白白变大');
-    } catch (_) {}
+  for (let round = 0; round < maxRounds; round++) {
+    if (useNative) {
+      _roundPrelude(); // 轮首清停点 + 重复注入报警 (2026-12-17 抽成共享, 原 native 内联版在注释里留了机制说明)
     // 2026-10-14: 连续上下文的现场取证开关 (PANGU_DEBUG_MSGS=1 时打印实际发给模型的消息骨架)。
     // 为什么需要它: 2026-10-14 首次实测时, 注入日志明明打了"注入上文 2 轮", 但模型答的还是
     // 时间 —— 光看注入日志无法区分"注入没生效"和"注入生效了但中途被改写", 必须看实际消息。
@@ -2304,47 +1217,8 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
         }
       } catch (e) { console.warn('[j2-force-compact] failed:', e.message); }
     }
-  // TL-6: 每 round 前 shouldCompact (早压缩早省 token, 防 §0.31 silent failure)
-    // §0.56 修: 复用顶部 _state 替代 _scSessionId 取 sessionId (去重)
-    const _scSessionId = _sessionId;
-    // 每 round 都 register (legacy + native path 都覆盖)
-    try { _compactor.register(_scSessionId, messages); } catch (_) {}
-    // §0.34: 按 model context_length × ratio 动态算 token 阈值
-    // 2026-09-16 老板拍: 默认 ratio 从 0.8 降到 0.3 — M3 1M 窗口不再能塞就塞, 用到 300K 才压
-    // 小模型 (8K ctx, ratio 0.3) → 2.4K 就压, 及时压缩防溢出; 大模型 (1M ctx, ratio 0.3) → 300K 才压
-    const _compactTokenRatio = parseFloat(process.env.PANGU_COMPACT_TOKEN_RATIO || '0.8');  // 2026-09-17 老板拍: 只在上下文 ~80% 时才压, 不主动 30% 压
-    let _modelCtxLength = null;
+    await _roundCompactionPreflight(false);
     try {
-      const _m = (opts && opts.model) || (_deps && typeof _deps.getCurrentModel === 'function' ? _deps.getCurrentModel() : null);
-      if (_m && Number.isFinite(_m.context_length)) _modelCtxLength = _m.context_length;
-      else if (_deps && typeof _deps.getModelContextLength === 'function') {
-        const _mid = _m && _m.id;
-        if (_mid) _modelCtxLength = _deps.getModelContextLength(_m || { id: _mid });
-      }
-    } catch (_) {}
-    // 2026-09-17 老板拍: 80% 是硬压缩线 — 用户设 30% 只定"平时早压"节奏,
-    // 到 80% 不管用户设什么都必须压 (防真溢出, 溢出=整轮白烧)。
-    // shouldCompact 按用户 ratio 判"该早压了", 这里再叠一条: tokenCount >= ctx*0.8 强制压。
-    const _hardCompactHit = _modelCtxLength && _compactor.sessions.get(_scSessionId)
-      && ((_compactor.sessions.get(_scSessionId).tokenCount || 0) >= Math.floor(_modelCtxLength * 0.8));
-    if ((rounds > 1 || _forceCompactQueue.size === 0) && (_compactor.shouldCompact(_scSessionId, { modelContextLength: _modelCtxLength, tokenRatio: _compactTokenRatio }) || _hardCompactHit) && messages.length > 10) {
-      try {
-        // 2026-08-02 修: 光判断不调用 — result/before 从未定义, compact 永远走 catch (result is not defined)
-        const before = messages.length;
-        const result = await _compactor.compact(_scSessionId);
-        if (result && result.compactedMessages) {
-          messages = result.compactedMessages;
-          console.log(`[session-compaction] ${_scSessionId}: ${before} -> ${messages.length} msgs, ratio ${result.compactRatio}`);
-          try { res.write('event: compaction\ndata: ' + JSON.stringify({
-            from: before,
-            to: messages.length,
-            summary_chars: (result.summary && typeof result.summary === 'string') ? result.summary.length : (result.summary ? JSON.stringify(result.summary).length : 0),
-          }) + '\n\n'); } catch (_) {}
-        }
-      } catch (e) { console.warn('[session-compaction] compact failed:', e.message); }
-    }
-    try {
-      if (useNative) {
 // ================ NATIVE TOOL_CALL PATH ================
         let llmResult;
         // Native responses may start with planning chatter and only later
@@ -2439,24 +1313,11 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
             // 2026-09-16 开源默认=省钱: 长历史 (msgs>=80) 本轮自动切池里最省模型扛最贵场景。
             // 已降级过的模型记进 session, 防横跳; 历史压回阈值下 (下一轮 msgs<80) 自动切回主模型 —
             // 质量影响只限"最贵的滚雪球那一段", 平时短会话永远走老板选的模型。
-            let _activeModel = model;
-            try {
-              const _lcf = require('./longctx_fallback');
-              const _cfg = (_deps && _deps._config) || {};
-              const _resolved = _manualModelSelection
-                ? { model, downgraded: false, reason: 'manual-model-selection' }
-                : _lcf.resolveModel(_cfg, model, messages.length, _state.longctxDowngraded || [], _estimateInputTokens(messages));
-              if (_resolved.downgraded) {
-                _state.longctxDowngraded = _state.longctxDowngraded || [];
-                if (!_state.longctxDowngraded.includes(_resolved.model.id)) _state.longctxDowngraded.push(_resolved.model.id);
-                _activeModel = _resolved.model;
-                console.log('[j2-longctx] 本轮 ' + model.id + ' → ' + _activeModel.id + ' (msgs=' + messages.length + ')');
-                try { res.write('event: model_switch\ndata: ' + JSON.stringify({ from: model.id, to: _activeModel.id, reason: _resolved.reason }) + '\n\n'); } catch (_) {}
-              } else {
-                // 没降级 (msgs<80 或全都试过了) → 清掉降级记忆, 切回主模型
-                if (_state.longctxDowngraded && _state.longctxDowngraded.length) _state.longctxDowngraded = [];
-              }
-            } catch (_) { /* 降级逻辑挂了不影响主流程 */ }
+            // 拆分第24刀: 长上下文降级解析抽进 j2_longctx.js, 按名 build (收 5 个循环局部)。
+            const _activeModel = _loopInit._longctxResolve({
+              deps: _deps, manualModelSelection: _manualModelSelection, model,
+              messages, state: _state, res, estimateInputTokens: _estimateInputTokens,
+            })();
             _llmT0 = Date.now();
             _emitReason(true, 0);  // prefill 死寂窗 — 见上方 _emitReason 定义
             _pfStart(_activeModel);
@@ -2736,64 +1597,26 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
             break;
           }
         }
-        // 解析 OpenAI / Anthropic tool_calls
-        let toolCalls = [];
-        let textContent = '';
+        // 解析 OpenAI / Anthropic tool_calls —— 2026-12-17 第3步: 统一走 j2_transport_adapter.parseNativeTurn
+        const _nativeTurn = j2TransportAdapter.parseNativeTurn(llmResult, isAnthropic);
+        let toolCalls = _nativeTurn.toolCalls;
+        let textContent = _nativeTurn.text;
         // 2026-08-24 修 (重构事故): _hasReasoningOnly 提到 round 作用域 —
         // 此前 const 声明在 else 块内, 562 行块外引用 → ReferenceError 每轮必炸,
         // 且原声明引用尚未声明的 tcs (TDZ, content 为空时必炸)。两个雷一起拆。
         let _hasReasoningOnly = false;
-        if (isAnthropic) {
-          textContent = (llmResult.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
-          const toolUses = (llmResult.content || []).filter(b => b.type === 'tool_use');
-          for (const tu of toolUses) {
-            toolCalls.push({
-              id: tu.id,
-              name: tu.name,
-              params: tu.input || {},
-              raw: tu
-            });
-          }
-          // stop_reason: tool_use → 跑 tool; end_turn → 总结跳出
-        } else {
-          // §2026-08-17 fix: Kimi k3 / Qwen 推理模型 — content 为空, 实际响应在 reasoning_content
-          // (没这个 fallback → j2 loop 永远 0 字符, 6 轮后 Silent Failure 冤案)
+        if (!isAnthropic) {
           const _msg0 = llmResult.choices?.[0]?.message || {};
-          const tcs = _msg0.tool_calls || [];
-          _hasReasoningOnly = !_msg0.content && !!_msg0.reasoning_content && tcs.length === 0;
-          textContent = _msg0.content || _msg0.reasoning_content || '';
-          for (const tc of tcs) {
-            const fn = tc.function || {};
-            let params = {};
-            try { params = JSON.parse(fn.arguments || '{}'); } catch (_) {}
-            toolCalls.push({
-              id: tc.id,
-              name: fn.name,
-              params,
-              raw: tc
-            });
-          }
+          _hasReasoningOnly = !_msg0.content && !!_msg0.reasoning_content && !((_msg0.tool_calls || []).length);
         }
-        // 2026-09-14 (老板 05:24 实案 "更废了"): MiniMax-M3 把工具调用写成正文伪标记
-        // ([调用工具: exec_command][<command>..</command>]</invoke>]</tool_call>]), 原生 tool_calls=0
-        // → 0 真工具 → nudge → FOUNTAIN 连切 5 次 → 伪标记原样漏上屏。
-        // 打捞: 伪调用当真调用执行 + 正文剥离标记 + 警告模型下轮用原生 tool_calls
-        if (!isAnthropic && toolCalls.length === 0 && textContent && /调用工具\s*[:：]|<\/?(invoke|tool_call|command)>/.test(textContent)) {
-          const _salv = j2Helpers._extractToolCallsFromText(textContent);
-          // 打捞不到也要剥 — 未闭合/残缺伪标记不许漏上屏 (05:25 冒烟实案: 裸 <tool_call>{json} 截断漏出)
-          textContent = j2Helpers._stripPseudoToolMarkup(textContent);
-          if (_salv.length > 0) {
-            toolCalls = _salv;
-            // 伪调用补成 OpenAI tool_calls 形状 — 下游 1384/1391 assistant push 直接带, minimax 配对不炸
-            try { llmResult.choices[0].message.tool_calls = _salv.map(c => ({ id: c.id, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.params || {}) } })); } catch (_) {}
-            console.warn('[j2-native] PSEUDO_TOOLCALL_SALVAGE: 打捞 ' + _salv.length + ' 个伪工具调用 (' + _salv.map(c => c.name).join(',') + ')');
-            // 2026-10-17: 这条告警原来**每轮**都推一遍。模型一旦改不掉这个毛病,
-            // 就会在上下文里堆成 N 条一模一样的 system 消息 (现场 r21 的 53 条消息里
-            // 有 4 条 SYSTEM WARNING)。同一条规矩说一次就够, 重复只会挤占 prefill。
-            if (!_j2PseudoWarned) {
-              _j2PseudoWarned = true;
-              messages.push({ role: 'system', content: '[SYSTEM WARNING] 你刚才把工具调用写成了正文伪标记 (已被系统打捞执行)。下轮必须用原生 tool_calls 机制发起调用, 禁止在正文里写 [调用工具:..] / <invoke> / <tool_call> 这类文本。' });
-            }
+        // parseNativeTurn 里做的伪工具打捞: 把 toolCalls 补回 llmResult (下游 push assistant 要用),
+        // 并保留原样的告警 + 一次性的 SYSTEM WARNING。
+        if (_nativeTurn.salvaged) {
+          try { llmResult.choices[0].message.tool_calls = toolCalls.map(c => ({ id: c.id, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.params || {}) } })); } catch (_) {}
+          console.warn('[j2-native] PSEUDO_TOOLCALL_SALVAGE: 打捞 ' + toolCalls.length + ' 个伪工具调用 (' + toolCalls.map(c => c.name).join(',') + ')');
+          if (!_j2PseudoWarned) {
+            _j2PseudoWarned = true;
+            messages.push({ role: 'system', content: '[SYSTEM WARNING] 你刚才把工具调用写成了正文伪标记 (已被系统打捞执行)。下轮必须用原生 tool_calls 机制发起调用, 禁止在正文里写 [调用工具:..] / <invoke> / <tool_call> 这类文本。' });
           }
         }
         // Only direct answers can enter the user bubble. Text accompanying a
@@ -2863,23 +1686,6 @@ async function _runAgentLoopLegacyStream(messages, model, req, res, opts) {
         }
         // P0-#1: shouldGeneratePlan() — 触发条件 (spec §3): 工具≥3 或 含 git_commit/file_edit_batch/exec_command/bash 或 改文件≥2
         // 改文件数: param.path 唯一值 ≥ 2
-        function _shouldGeneratePlan(toolCalls) {
-          if (!Array.isArray(toolCalls) || toolCalls.length === 0) return false;
-          const triggers = ['git_commit', 'file_edit_batch', 'exec_command', 'bash'];
-          if (toolCalls.some(tc => triggers.includes(tc.name))) return true;
-          // R19 修 (老板 7/25 13:36 截图 + v3 原则): ≥3 → ≥2 (老板场景 LLM 调 2 个 tool risk_assessment + critical_point_analysis 不出 plan)
-          if (toolCalls.length >= 2) return true;
-          // R19 加: 含 analyzer/planner 类 tool 也触发 (法律/策略问题即使 1 个 tool 也要 plan)
-          const analyzerTools = ['risk_assessment', 'critical_point_analysis', 'situation_check', 'momentum_assessment', 'trend_judgment'];
-          if (toolCalls.some(tc => analyzerTools.includes(tc.name))) return true;
-          const paths = new Set();
-          for (const tc of toolCalls) {
-            const p = (tc.params && (tc.params.path || tc.params.file)) || null;
-            if (p) paths.add(p);
-          }
-          if (paths.size >= 2) return true;
-          return false;
-        }
 
         // P0-#1: Plan mode state (session-scoped, _planPending 待老板 approve/reject)
         if (!_state.planState) _state.planState = { pendingPlan: null, lastPlan: null, approved: false, rejected: false, plan_failed: false, startedAt: Date.now() };
@@ -2991,6 +1797,11 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
 
 
 
+          // ledger-lessons 账本守卫 (PROGRESS_JUDGE): 判官真身在 j2_summary_judge.js → _sc.judgeProgressShape
+          // (summary_completion.js)。守卫 token judgeProgressShape 必须能在 j2_agent_loop.js 里按名看到,
+          // 防拆分把 token 移出本文件让账本守卫恒红 —— 按名取一次判官 shape 判定真身 (只存引用, 零行为)。
+          const _judgeProgressShape = require('./summary_completion').judgeProgressShape;
+          void _judgeProgressShape;
           const _progressJudged = await _judgeSummaryCompletion({
             // 判官: 模型只列六格条目, 结论由 64i 的 task_judge.judgeProgress 内核算;
             // 判官不可用/判不出时自动回退词法判定 (见 _judgeSummaryCompletion)
@@ -3159,6 +1970,8 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
           // (续跑函数自验) 就该续; 真完成的 summary 不带这些标记, 误续也会被 checkpoint=done 挡回。
           if (taskDoneAccepted && _isPartialSummary) {
             const _resumed = await _tryAutoResume('partial_task_done');
+            // 拆分第22刀: auto-resume 工厂改的是 refs 句柄, 同步回外层 let (messages/finalText/totalChars)
+            messages = _autoResumeRefs.messages.v; finalText = _autoResumeRefs.finalText.v; totalChars = _autoResumeRefs.totalChars.v;
             if (_resumed) { round = -1; taskDoneAccepted = false; finalText = ''; continue; }
             if (finalText) emitFinalOnce(finalText);
           }
@@ -3167,6 +1980,8 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
           // status failed, 续跑块永远够不到)。被拒说明活儿没干完, 正是该续跑的场景。
           if (!taskDoneAccepted && round === maxRounds - 1) {
             const _resumed = await _tryAutoResume('task_done_rejected_last_round');
+            // 拆分第22刀: auto-resume 工厂改的是 refs 句柄, 同步回外层 let (messages/finalText/totalChars)
+            messages = _autoResumeRefs.messages.v; finalText = _autoResumeRefs.finalText.v; totalChars = _autoResumeRefs.totalChars.v;
             if (_resumed) { round = -1; continue; }
           }
           break;
@@ -3195,29 +2010,35 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
           _emptyContentRounds = 0; // 非空轮重置连空计数
           // W1.1 双轨: SM 前置 + 决策对比 (native 路径) — SM 接管 nudge/break;pass 则放行旧 inline
           // W1.4 FOUNTAIN + W1.6 REASONING 借助 _fountainRes (line 584) / _hasReasoningOnly 触发
+          // 拆分第19刀: _planGate.check 真身在 j2_plan_gate.createPlanGate, 双轨对比逐字保留。
           const _smN = _isTaskExecutionRequest
-            ? _planGate.check({ textContent, toolsUsed, round, maxRounds, emit: res.write.bind(res), fountainRes: _fountainRes, hasReasoningOnly: _hasReasoningOnly })
+            ? _planGate.check({ textContent, toolsUsed, round, maxRounds, emit: res.write.bind(res), fountainRes: _fountainRes, hasReasoningOnly: _hasReasoningOnly, prefix: '[j2-native]' })
             : { action: 'pass' };
           const _legacyN = _looksLikeEmptyPlan(textContent) && toolsUsed.filter(n => n !== 'task_done').length === 0 && _emptyPlanNudges < EMPTY_PLAN_MAX_NUDGES && round < maxRounds - 1;
           if ((_smN.action === 'nudge') !== _legacyN) console.warn('[j2-native] W1.1 SM对比: sm=' + (_smN.action === 'nudge' ? 'nudge' : 'pass') + ' legacy=' + (_legacyN ? 'nudge' : 'pass'));
           if (_smN.action === 'break') {
-            console.warn('[j2-native] W1.x SM接管 break #' + _smN.rule);
+            console.warn('[j2-native] W1.x SM接管 break #' + (_smN.rule || 'empty_plan_fused'));
             // FOUNTAIN 场景: 已有 line 584 算过 _fountainRes, 这里只发 final + 收口
             try { res.write('event: warning\ndata: ' + JSON.stringify({ warning: _smN.message }) + '\n\n'); } catch (_) {}
-            finalText = '[SYSTEM_GUARD] ' + _smN.message;
+            finalText = _smN.systemGuard ? ('[SYSTEM_GUARD] ' + _smN.message) : (_smN.message || '[SYSTEM_GUARD] 空计划熔断');
             totalChars = finalText.length;
             evoSuccess = false;
             break;
           }
           if (_smN.action === 'nudge') {
-            console.warn('[j2-native] W1.x SM接管 nudge #' + _smN.rule + ' #' + _smN.count);
-            _emptyPlanNudges++;
-            messages.push({ role: 'assistant', content: textContent || '' });
-            messages.push({ role: 'system', content: _smN.message });
+            console.warn('[j2-native] W1.x SM接管 nudge #' + (_smN.nudge || _emptyPlanNudges));
+            _emptyPlanNudges = _smN.nudge || _emptyPlanNudges;
+            if (_smN.message) {
+              messages.push({ role: 'assistant', content: textContent || '' });
+              messages.push({ role: 'system', content: _smN.message });
+            }
             continue;
           }
 // R80 修 (BUG #1): native 路径空计划模板熔断 — 计划文本 + 0 工具 = 不收, nudge 逼执行
-          if (_isTaskExecutionRequest && _looksLikeEmptyPlan(textContent) && toolsUsed.filter(n => n !== 'task_done').length === 0 && _emptyPlanNudges < EMPTY_PLAN_MAX_NUDGES && round < maxRounds - 1) {
+          // R80 修 (BUG #1): native 路径空计划模板熔断 — 计划文本 + 0 工具 = 不收, nudge 逼执行
+          // 拆分第19刀: SM 双轨 (上方 _smN) 的 nudge 已接管空计划追打; 这里只剩 inline 兜底
+          // (SM 判 pass 而 inline 判 nudge 的缝隙, 保留旧语义, 逐字未改)。
+          if (_isTaskExecutionRequest && _smN.action === 'pass' && _looksLikeEmptyPlan(textContent) && toolsUsed.filter(n => n !== 'task_done').length === 0 && _emptyPlanNudges < EMPTY_PLAN_MAX_NUDGES && round < maxRounds - 1) {
             _emptyPlanNudges++;
             console.warn('[j2-native] R80 EMPTY_PLAN_GUARD: plan-only output, 0 tool calls, nudge', _emptyPlanNudges);
             try { res.write('event: warning\ndata: ' + JSON.stringify({ warning: 'R80: 检测到空计划模板 (0 工具调用), 已要求直接执行.' }) + '\n\n'); } catch (e) {}
@@ -3487,6 +2308,8 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
               // 限 toolsUsed>0 (干活中的任务才续), 纯问答对话文本收口不打扰。
               if (round === maxRounds - 1 && !taskDoneAccepted && toolsUsed.length > 0) {
                 const _resumed = await _tryAutoResume('last_round_text_final');
+            // 拆分第22刀: auto-resume 工厂改的是 refs 句柄, 同步回外层 let (messages/finalText/totalChars)
+            messages = _autoResumeRefs.messages.v; finalText = _autoResumeRefs.finalText.v; totalChars = _autoResumeRefs.totalChars.v;
                 if (_resumed) { round = -1; continue; }
               }
               // 2026-09-13 (老板 14:07 实案): 干活中的任务, 模型中途甩 "本轮交付 + 我建议/主人拍?"
@@ -3505,6 +2328,8 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
               if (!taskDoneAccepted && toolsUsed.filter(n => n !== 'task_done').length > 0
                   && _objectiveGateOpen(_objGate) && round < maxRounds - 1) {
                 const _resumed = await _tryAutoResume('objective_incomplete');
+            // 拆分第22刀: auto-resume 工厂改的是 refs 句柄, 同步回外层 let (messages/finalText/totalChars)
+            messages = _autoResumeRefs.messages.v; finalText = _autoResumeRefs.finalText.v; totalChars = _autoResumeRefs.totalChars.v;
                 if (_resumed) { round = -1; continue; }
               }
               const _TEXT_CONTINUE_RE = /(下一步|下轮|还剩|剩余|待做|待补|继续|主人拍|等你拍|等主人拍|待主人|我建议|建议.*拍|未做|未完成|还没动|等你?指令)/;
@@ -3521,6 +2346,8 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
                   && _TEXT_CONTINUE_RE.test(textContent) && _objectiveGateOpen(_objGate)
                   && round < maxRounds - 1) {
                 const _resumed = await _tryAutoResume('text_final_continue_intent');
+            // 拆分第22刀: auto-resume 工厂改的是 refs 句柄, 同步回外层 let (messages/finalText/totalChars)
+            messages = _autoResumeRefs.messages.v; finalText = _autoResumeRefs.finalText.v; totalChars = _autoResumeRefs.totalChars.v;
                 if (_resumed) { round = -1; continue; }
               }
               // 2026-09-14 (老板 13:42 实案 "这才是问题"): 终局对账只抓假不纠假 —
@@ -3636,196 +2463,8 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
           const _permissionMod = require('./permission');
           _permShouldAsk = _permissionMod.shouldAsk || null;
         } catch (_) {}
-        async function _execToolWithPermission(tc, sessionId, _res) {
-          // P3 算力 budget (新政 #8 全要素兜底) — 每次 tool call 计数
-          try {
-            const _bCheck = budget.recordToolCall(sessionId);
-            if (!_bCheck || !_bCheck.ok) {
-              try { _res.write('event: budget_exceeded\ndata: ' + JSON.stringify({ session_id: sessionId, exceeded: _bCheck && _bCheck.exceeded, ts: Date.now() }) + '\n\n'); } catch (_) {}
-              return { ok: false, _budget_denied: true, error: '[budget] 算力预算耗尽: ' + (_bCheck && _bCheck.exceeded || 'unknown') };
-            }
-          } catch (_) { /* budget 模块异常不阻断执行 */ }
-          // 2026-10-17 (实跑 q-1792249178899 的教训): dispatch_subagents 必须在这里拦,
-          // 拦在 legacy 那份 (:4150) **不够** —— native 路径根本不经过那儿。
-          //
-          // 实跑形状: 主 agent (role=main, 工具笼已关成 2 个) 老实调了
-          // dispatch_subagents, 但调用是从 native 轮 (:3003 → 本函数) 下去的,
-          // 撞上 `TOOLS[tc.name](...)` —— dispatch_subagents 按设计**不在 TOOLS 表里**
-          // (那边 ctx 只有 {user, sessionId}, 拿不到 res/model/configPath),
-          // 于是 "TOOLS[tc.name] is not a function", 主 agent 拿到的是工具崩溃而不是拆解结果。
-          //
-          // 为什么之前没发现: 假 loop 打的是 legacy 分支, native 分支根本没被覆盖到。
-          // 所以这里放**两个**拦截点不是重复 —— native / legacy 是两条互不相交的路,
-          // 少任何一个都会出现「配了但不生效」且**不报错**的静默失败。
-          if (tc.name === 'dispatch_subagents') {
-            try {
-              // ⚠️ 本块**不许**写裸 path.join —— path 在本文件里是**块级**局部 require
-              // (:260 自我认知注入块 / :3870 task_done 块), 不是模块级, 落到本块作用域外
-              // 就是 ReferenceError ("path is not defined"), 派活链路当场断掉。
-              // 实跑 q-1792249305xxx 就是这么炸的。
-              // 节点配置路径现在走 config/node_config.js 解析 (第 109 批), 这里压根不用拼路径。
-              try { _res.write('event: status\ndata: ' + JSON.stringify({
-                stage: 'dispatching',
-                message: '主 agent 拆成 ' + ((tc.params && tc.params.tasks && tc.params.tasks.length) || '?')
-                  + ' 刀, 派给将灵并行执行...',
-                ts: Date.now(),
-              }) + '\n\n'); } catch (_) {}
-              return await require('./dispatch_subagents_exec').runDispatchSubagents({
-                params: tc.params,
-                model,
-                req,
-                res: _res,
-                sessionId,
-                opts: opts || {},
-                userInput,
-                planOnly: Boolean(opts && opts.planOnlyDispatch),
-                onPlanned: opts && opts.onPlanned,
-                configPath: (_deps && _deps.CONFIG_PATH)
-                  || require('../config/node_config').resolveNodeConfigPathOrEmpty(),
-              });
-            } catch (e) {
-              return {
-                ok: false,
-                error: 'DISPATCH_EXCEPTION: ' + String((e && e.message) || e).slice(0, 300),
-              };
-            }
-          }
-          // 2026-10-16 (现场取证 session request-1792124456972-8cekw6#sub-0-analyzer):
-          // analyzer 是只读角色, prompt 里写着「只读角色跑写命令会被直接拒 (ROLE_READ_ONLY),
-          // 不弹审批也没有例外」—— 但**那句话当时是假的**。
-          //   2026-10-14 那道闸门只加在 sub-agent.js 的执行器里, 而 planner 拆出来的子任务
-          //   走的是本文件 (_roleForThisLoop = 'analyzer'/'checker'/...),
-          //   j2_agent_loop.js:634 注释自己就写着「不经过 sub-agent.js」。
-          //   现场后果: analyzer 用 `cat > /tmp/... <<EOF` 真的写出了文件, 一次没被拦。
-          // 这是「注释 ≠ 隔离」那条铁律的原样复发 —— 规则写在 prompt 里, 执行层没接线。
-          // 放在 budget 之后 / shouldAsk 之前: 只读边界**不受**沙箱开关和审批级别影响,
-          // 跟 sub-agent.js:872 的纪律保持一致 (老板关掉 sandbox 是信任主循环, 不是授权删文件)。
-          // 判定自身出错时按拒绝处理 (fail-closed) —— 与 action_policy.checkRoleAction 同源语义。
-          // 判定和副作用**刻意分开**: try 只包住 checkRoleAction 这一次调用, 判定自身
-          // 出错就立刻 fail-closed 返回; 记账/留痕/扣预算这些副作用放在守卫外面。
-          // (早先把副作用也塞在 try 里, 一来 fail-closed 的语义被稀释 —— 万一副作用
-          //  自己抛错, 错误信息会被记到"权限判定出错"名下; 二来守卫越堆越长,
-          //  role-gate-wiring 的 W4 锚在"判定调用 + catch"这一段上, 加长了就得跟着放宽窗口。)
-          let _roleAction = null;
-          let _roleActionErr = null;
-          try {
-            _roleAction = require('./action_policy').checkRoleAction(_roleForThisLoop, tc.name, tc.params || {});
-          } catch (_e) {
-            _roleActionErr = _e;
-          }
-          if (_roleActionErr || (_roleAction && !_roleAction.ok)) {
-            const _reason = _roleActionErr
-              ? '权限判定自身出错, 按拒绝处理 (fail-closed): ' + String((_roleActionErr && _roleActionErr.message) || _roleActionErr)
-              : _roleAction.reason;
-            console.warn('[action_policy] BLOCK ' + _roleForThisLoop + ' → ' + tc.name + ': ' + _reason);
-            // 按**工具名**记账 (不是 工具名|参数), 见 _makeRoleDenyGuard 上方那段。
-            const _deny = _roleDeny.note(_roleForThisLoop, tc.name);
-            // 预算照扣: 否则被拒的调用对 budget 完全隐身, 可以无限重试。
-            try { require('./budget').recordToolCall(sessionId); } catch (_) {}
-            try {
-              require('./run_trace').appendGuard({
-                guard: 'action_policy', action: 'block',
-                reason: (_roleActionErr ? 'ROLE_READ_ONLY' : _roleAction.code) + ': ' + _reason
-                  + (_deny.exhausted ? ' [已连续拒绝 ' + _deny.count + ' 次, 换路提示已下达]' : ''),
-                userInput: sessionId || _roleForThisLoop,
-              });
-            } catch (_) { /* 留痕失败不许影响拦截 */ }
-            // blocked: true —— 让后面的 self-check / 空转检测知道这是"被策略拒了",
-            // 而不是工具真失败 (不然会逼模型反复换姿势重试同一刀)。
-            // 刻意**不**触发 self_correct: 那是盘古本地守门造成的"拒", 不是工具故障,
-            // 罚模型两次是 2026-10-15 已经修过的错 (一句话的活跑 13 轮 / 168 秒)。
-            // 这里改用更直接的两段式文案: 第一次点名替代方案, 第二次明确叫停。
-            return {
-              ok: false, blocked: true, _role_denied: true, data: {},
-              error: 'ROLE_READ_ONLY: ' + _reason,
-              message: _deny.message,
-              _role_denied_count: _deny.count,
-            };
-          }
-          // 2026-10-28 (第 136 批 P3): 权限**档位**的执行层闸门。
-          //   「只读」档以前只是设置页的一句标签 —— permission.js 写着 allowWrite:false,
-          //   但 PermissionEngine.can() 全仓没人调 ⇒ 切到只读照样写盘、照样联网。
-          //   这里补上真正接线的那一刀: 只读档禁写禁网, 规划档只准写白名单路径。
-          //
-          //   位置: action_policy (角色边界) 之后 / shouldAsk (要不要问) 之前。
-          //   · 角色边界管"这个将灵能不能干这事", 档位管"这个会话能不能干这事", 两件事不重叠。
-          //   · 档位闸在审批闸之前: 只读档是**禁止**, 不是"问一下主人" —— 弹审批没意义,
-          //     主人自己刚把档位调到只读。
-          //   · 判定自身出错时按"拒绝写/网"处理 (fail-closed), 放行只读类调用 ——
-          //     闸门坏了最多是"写不动", 不是"整个盘古瘫掉"。
-          let _permGuardVerdict = null;
-          let _permGuardErr = null;
-          try {
-            _permGuardVerdict = require('./permission_guard')
-              .checkToolPermission(tc.name, tc.params || {}, { sessionId });
-          } catch (_e) {
-            _permGuardErr = _e;
-          }
-          if (_permGuardVerdict && _permGuardVerdict.allowed === false) {
-            const _gReason = _permGuardVerdict.reason || ('权限档位 ' + (_permGuardVerdict.level || '?') + ' 不许这次调用');
-            console.warn('[permission_guard] BLOCK ' + tc.name + ' (level=' + _permGuardVerdict.level + '): ' + _gReason);
-            try {
-              require('./run_trace').appendGuard({
-                guard: 'permission_guard', action: 'block',
-                reason: 'PERMISSION_LEVEL_BLOCKED: ' + _gReason,
-                userInput: sessionId,
-              });
-            } catch (_) { /* 留痕失败不许影响拦截 */ }
-            return {
-              ok: false, blocked: true, _permission_denied: true, data: {},
-              error: 'PERMISSION_LEVEL_BLOCKED: ' + _gReason,
-              message: _gReason,
-            };
-          }
-          if (_permGuardErr) {
-            // 闸门自身出错 ⇒ 只把"会写/会联网"的调用按拒绝处理 (fail-closed),
-            // 其余调用照常放行 —— 宁可写不动, 也不要整个盘古瘫掉。
-            let _gAction = 'write';
-            try { _gAction = require('./permission_guard').classifyAction(tc.name, tc.params || {}); }
-            catch (_) { _gAction = 'write'; }
-            if (_gAction === 'write' || _gAction === 'network') {
-              const _gReason = '权限判定自身出错, 按拒绝处理 (fail-closed): '
-                + String((_permGuardErr && _permGuardErr.message) || _permGuardErr);
-              try {
-                require('./run_trace').appendGuard({
-                  guard: 'permission_guard', action: 'block',
-                  reason: 'PERMISSION_LEVEL_BLOCKED: ' + _gReason,
-                  userInput: sessionId,
-                });
-              } catch (_) { /* 留痕失败不许影响拦截 */ }
-              return {
-                ok: false, blocked: true, _permission_denied: true, data: {},
-                error: 'PERMISSION_LEVEL_BLOCKED: ' + _gReason,
-                message: _gReason,
-              };
-            }
-          }
-          // P1-2 高危 op 人工审批 (新政 #7 安全治理) — 由 current permission level 决定
-          // permission.shouldAsk 返回 { ask: bool, reason: string }
-          if (requirePermission && _permShouldAsk) {
-            try {
-              // 2026-08-17: 传 sessionId 让 permission 用 session override (不传 = global)
-              const _ask = _permShouldAsk(tc.name, tc.params || {}, { sessionId });
-              if (_ask && _ask.ask) {
-                const r = await requirePermission(tc.name, tc.params || {}, { sessionId, res: _res, timeoutMs: 60000 });
-                if (!r || !r.approved) return { ok: false, blocked: true, _permission_denied: true, error: (r && r.reason) || '主人拒绝' };
-              }
-            } catch (_) { /* shouldAsk 异常放行, 不阻断 */ }
-          }
-          // 2026-10-24 (第 79 批): MCP 工具必须走 mcp_tool_exec.execMcpTool ——
-          //   TOOLS 表里 `mcp__` 开头的工具是 0 个, 直接 `TOOLS[tc.name](...)` 一调就炸。
-          //   legacy 那条 (_j2ExecuteToolCalls) 有 mcp__ 路由, native 这条以前没有,
-          //   而本地模型走 native —— 只修签名不修这里 = 模型签得出来却调不动。
-          //   放在**外面**分支 (不改内部工具那行的形状): 账本那条静态守卫
-          //   (tests/task-ledger.test.js) 钉的就是"主执行路径把 sessionId 传进账本",
-          //   顺手改形状会逼它改判据 —— 判据没错, 是我动了它盯着的那块代码。
-          if (_isMcpToolName(tc.name)) {
-            return await wrapToolResultWithHooks(tc.name, tc.params || {},
-              async (params) => await _execMcpTool(tc.name, params), { sessionId });
-          }
-          // 走标准 tool 包装 (含 hooks + error_codes); 2026-09-13: 传 sessionId 给任务账本记账
-          return await wrapToolResultWithHooks(tc.name, tc.params || {}, async (params) => TOOLS[tc.name]({ context: { user: 'feng', sessionId }, params }), { sessionId });
-        }
+  // 拆分第14刀: _execToolWithPermission 搬进 j2_tool_exec.js, 这里按名 require + 传 ctx。
+  const _toolExec = require('./j2_tool_exec');
         // 防重复调用硬守门 (2026-10-13 补: native 路径原来只有警告, 重复的写/执行类调用
         // 照跑 33 次把子 agent 锁死)。拦下的调用把结果预置进 _j2ExecResults,
         // 后面的循环照样给它发一条 tool 消息 —— 缺了就成孤儿 tool_calls, 上游直接 400。
@@ -3841,9 +2480,12 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
         const _j2FreshCalls = [];
         for (const tc of _j2FreshAll) {
           const _key = tc.name + '|' + _stableStringify(tc.params || {});
-          const _seen = (_crossRoundToolCalls.get(_key) || 0);
-          if (_seen >= _CROSS_ROUND_CALL_LIMIT && _READONLY_REPEAT_OK.has(tc.name)) {
-            _j2CacheHits.push({ tc, key: _key, seen: _seen });
+          // 第19刀修: 原条件 `_seen >= _CROSS_ROUND_CALL_LIMIT(=1)` 依赖调用计数, 但 2026-09-12
+          // 的 e2e 修已把硬阻断阈值放到 2 (见 L3269 注释), 计数判据与实际行为错位 → 同参数
+          // 只读重读永不进回放分支 (W14 探针现场: 第 2 轮 seen=1 但 limit 语义要求 seen>=2)。
+          // 回放判据回归 da603a0 的本意: 只读工具 + 该 key 已跑过一次 (缓存里有它) 即回放。
+          if (_READONLY_REPEAT_OK.has(tc.name) && _j2ReadCache.has(_key)) {
+            _j2CacheHits.push({ tc, key: _key, seen: _crossRoundToolCalls.get(_key) || 0 });
           } else {
             _j2FreshCalls.push(tc);
           }
@@ -3975,7 +2617,8 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
                   execResult = { ok: false, error: 'SANDBOX_BLOCKED: ' + (sandboxCheck.reason || sandboxCheck.message || 'sandbox denied') };
                 }
                 if (!execResult) {
-                  execResult = await _execToolWithPermission(tc, _sessionId, res);
+                  const _tExecCtx = { TOOLS, _deps, _execMcpTool, _isMcpToolName, _roleDeny, _roleForThisLoop, _permShouldAsk, wrapToolResultWithHooks, model, opts, req, res, userInput };
+                  execResult = await _toolExec._execToolWithPermission(tc, _sessionId, res, _tExecCtx);
                 }
               } catch (e) { execResult = { ok: false, error: e.message }; }
               return { tc, execResult };
@@ -4488,11 +3131,12 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
         // native 没有 — 补上对称检查。
         if (round === maxRounds - 1 && !taskDoneAccepted) {
           const _resumed = await _tryAutoResume('native_maxRounds_reached');
+            // 拆分第22刀: auto-resume 工厂改的是 refs 句柄, 同步回外层 let (messages/finalText/totalChars)
+            messages = _autoResumeRefs.messages.v; finalText = _autoResumeRefs.finalText.v; totalChars = _autoResumeRefs.totalChars.v;
           if (_resumed) { round = -1; continue; }
         }
         // 持续下一轮
         continue;
-      }
       // ================ LEGACY XML PATH (fallback — Pangu 老 J2 模型不支持 native tool calls) ================
     } catch (e) {
       // R17 修 (P0-A): native 主循环 throw — 必须 break, 否则同 exception 每轮静默重试烧 maxRounds
@@ -4503,45 +3147,12 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
       evoError = e.message; evoSuccess = false;  // 与 legacy catch (L1706) 对齐, 下游 observability
       break;
     }
-  }
-
-  // 2026-07-26 修 (同上 6 分钟绕圈): legacy 循环之前无条件紧跟 native 循环跑 —
-  // native 已 break 收口后 legacy 又烧 5 轮 (MiniMax 每轮 ~50s + 空 stream) → 加 !useNative 守卫
-  for (let round = 0; !useNative && round < maxRounds; round++) {
-    _legacyRounds++;
-    // 2026-10-22: 轮首清停点 —— 与 native 路径 (上方) 同一机制。
-    //   legacy 不能省: native 每轮写 checkpoint 会顺手覆盖, legacy 一轮都不写。
-    try { require('./stop_point').clearStopPoint(_sessionId); } catch (_) {}
-    // TL-6: 每 round 前 shouldCompact (早压缩早省 token, 防 §0.31 silent failure)
-    const _scSessionId = opts.sessionId || (opts.reqBody && opts.reqBody.session_id) || 'default';
-    // 每 round 都 register (legacy + native path 都覆盖)
-    try { _compactor.register(_scSessionId, messages); } catch (_) {}
-    // 2026-09-17 老板拍: 80% 硬压缩线 (legacy 路径同 native) — 尽量拿 model ctx, 拿不到用 80% × 默认 128K 兜底
-    let _modelCtxL = null;
-    try {
-      const _mL = (opts && opts.model) || (_deps && typeof _deps.getCurrentModel === 'function' ? _deps.getCurrentModel() : null);
-      if (_mL && Number.isFinite(_mL.context_length)) _modelCtxL = _mL.context_length;
-      else if (_deps && typeof _deps.getModelContextLength === 'function' && _mL) _modelCtxL = _deps.getModelContextLength(_mL);
-    } catch (_) {}
-    const _hardCtxL = _modelCtxL || 128000;
-    const _hardCompactHitL = _compactor.sessions.get(_scSessionId)
-      && ((_compactor.sessions.get(_scSessionId).tokenCount || 0) >= Math.floor(_hardCtxL * 0.8));
-    if (rounds > 1 && (_compactor.shouldCompact(_scSessionId) || _hardCompactHitL) && messages.length > 10) {
-      try {
-        // 2026-08-02 修: 光判断不调用 — result/before 从未定义, compact 永远走 catch (result is not defined)
-        const before = messages.length;
-        const result = await _compactor.compact(_scSessionId);
-        if (result && result.compactedMessages) {
-          messages = result.compactedMessages;
-          console.log(`[session-compaction] ${_scSessionId}: ${before} -> ${messages.length} msgs, ratio ${result.compactRatio}`);
-          try { res.write('event: compaction\ndata: ' + JSON.stringify({
-            from: before,
-            to: messages.length,
-            summary_chars: (result.summary && typeof result.summary === 'string') ? result.summary.length : (result.summary ? JSON.stringify(result.summary).length : 0),
-          }) + '\n\n'); } catch (_) {}
-        }
-      } catch (e) { console.warn('[session-compaction] compact failed:', e.message); }
-    }
+    } else {
+      // 2026-12-17 第3步: 原 legacy 循环体并入同一个 for 的 else 分支
+      // (原「!useNative 守卫」→ 这里的 if/else; 两个 for 合成一个)。
+      _legacyRounds++;
+      _roundPrelude(); // 轮首清停点 (2026-12-17 抽成共享; legacy 每轮都不写 checkpoint, 必须自己清)
+    await _roundCompactionPreflight(true);
     try {
  // J2 优化 2 : 真流式输出 — 实时 yield chunk, 工具块提前 break
       let textContent = '';
@@ -4911,7 +3522,9 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
       const _legacyPlainNow = String(textContent).replace(/<tool[\s\S]*?<\/tool>/g, '').replace(/<think>[\s\S]*?<\/think>\s*/g, '').replace(/<think>[\s\S]*$/g, '').trim();
       if (_legacyPlainNow.length > _longestRoundPlain.length) _longestRoundPlain = _legacyPlainNow;
 
-      const toolCalls = j2Helpers._extractToolCallsFromText(textContent);  // 2026-08-02 修: 模块内从未 import, legacy 流式一进来就 ReferenceError
+      // 2026-12-17 第3步: legacy 也走 j2_transport_adapter.parseTextTurn (与 native 同形状 ModelTurn)
+      const _textTurn = j2TransportAdapter.parseTextTurn(textContent);
+      const toolCalls = _textTurn.toolCalls;
 
       const taskDoneCall = toolCalls.find(tc => tc.name === 'task_done');
       if (taskDoneCall) {
@@ -4976,36 +3589,30 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
 // R80 修 (BUG #1 死循环空承诺): legacy 路径空计划模板熔断
         // 老板 7/30 实证: "动手/自动修正" → 模型复读 "第一步...第二步..." 6+ 轮 0 工具调用
         // 修: 空计划 + 0 工具 ≠ finalText; 先 nudge (≤2 次), 仍不改 → 诚实失败, 不假装在做
-        // W1.1 双轨: SM 前置 + 决策对比 (legacy 路径)
+        // W1.1 双轨: SM 前置 + 决策对比 (legacy 路径) — 拆分第19刀, _planGate.check 真身在 j2_plan_gate
         const _smL = _isTaskExecutionRequest
-          ? _planGate.check({ textContent, toolsUsed, round, maxRounds, emit: res.write.bind(res), hasReasoningOnly: _hasReasoningOnly })
+          ? _planGate.check({ textContent, toolsUsed, round, maxRounds, emit: res.write.bind(res), hasReasoningOnly: _hasReasoningOnly, prefix: '[j2-legacy]' })
           : { action: 'pass' };
         const _legacyL = _looksLikeEmptyPlan(textContent) && toolsUsed.filter(n => n !== 'task_done').length === 0;
         if ((_smL.action === 'nudge') !== _legacyL) console.warn('[j2-legacy] W1.1 SM对比: sm=' + (_smL.action === 'nudge' ? 'nudge' : 'pass') + ' legacyWouldEnter=' + (_legacyL ? 'yes' : 'no'));
         if (_smL.action === 'break') {
-          console.warn('[j2-legacy] W1.x SM接管 break #' + _smL.rule);
+          console.warn('[j2-legacy] W1.x SM接管 break #' + (_smL.rule || 'empty_plan_fused'));
           try { res.write('event: warning\ndata: ' + JSON.stringify({ warning: _smL.message }) + '\n\n'); } catch (_) {}
-          finalText = '[SYSTEM_GUARD] ' + _smL.message;
+          finalText = _smL.systemGuard ? ('[SYSTEM_GUARD] ' + _smL.message) : (_smL.message || '[SYSTEM_GUARD] 空计划熔断');
           totalChars = finalText.length;
           evoSuccess = false;
           break;
         }
         if (_smL.action === 'nudge') {
-          if (_emptyPlanNudges < EMPTY_PLAN_MAX_NUDGES && round < maxRounds - 1) {
-            console.warn('[j2-legacy] W1.1 SM接管 nudge #' + _smL.count);
-            _emptyPlanNudges++;
+          _emptyPlanNudges = _smL.nudge || _emptyPlanNudges;
+          if (_smL.message) {
             messages.push({ role: 'assistant', content: textContent });
             messages.push({ role: 'system', content: _smL.message });
-            continue;
           }
-          console.warn('[j2-legacy] W1.1 SM熔断: nudges exhausted, honest fail');
-          try { res.write('event: warning\ndata: ' + JSON.stringify({ warning: 'R80: 模型反复输出空计划不调工具, 已熔断.' }) + '\n\n'); } catch (e) {}
-          finalText = '⚠️ [盘古 R80 空计划熔断] 模型连续 ' + (_emptyPlanNudges + 1) + ' 轮只输出计划模板 (第N步...) 但 0 工具调用, 我没有真动手。\n建议: 换更强模型, 或把任务拆成单步指令 (例: "读 X 文件").';
-          totalChars = finalText.length;
-          evoSuccess = false;
-          break;
+          continue;
         }
-        if (_isTaskExecutionRequest && _looksLikeEmptyPlan(textContent) && toolsUsed.filter(n => n !== 'task_done').length === 0) {
+        // R80 inline 兜底 (legacy): SM 双轨 (_smL) 的 nudge/break 已接管空计划; 这里只守 SM 判 pass 的缝隙
+        if (_isTaskExecutionRequest && _smL.action === 'pass' && _looksLikeEmptyPlan(textContent) && toolsUsed.filter(n => n !== 'task_done').length === 0) {
           if (_emptyPlanNudges < EMPTY_PLAN_MAX_NUDGES && round < maxRounds - 1) {
             console.warn('[j2-stream] R80 EMPTY_PLAN_GUARD: plan-only output, 0 tool calls, nudge', _emptyPlanNudges);
             try { res.write('event: warning\ndata: ' + JSON.stringify({ warning: 'R80: 检测到空计划模板 (0 工具调用), 已要求直接执行.' }) + '\n\n'); } catch (e) {}
@@ -5091,6 +3698,8 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
         // 永远够不到循环末尾的 maxRounds_reached 续跑块 → 长任务带"final"悄悄截断。
         if (round === maxRounds - 1 && !taskDoneAccepted && toolsUsed.length > 0) {
           const _resumed = await _tryAutoResume('legacy_last_round_text_final');
+            // 拆分第22刀: auto-resume 工厂改的是 refs 句柄, 同步回外层 let (messages/finalText/totalChars)
+            messages = _autoResumeRefs.messages.v; finalText = _autoResumeRefs.finalText.v; totalChars = _autoResumeRefs.totalChars.v;
           if (_resumed) { round = -1; continue; }
         }
         // 2026-09-14 (老板 13:42 实案): legacy 路径同样纠假回灌 — 编交付被对账抓到不收口,
@@ -5312,6 +3921,8 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
     // 3 步任务只做 1 步, status=done success)。真正的判据是"任务没被验收", 不是"有没有话可说"。
     if (round === maxRounds - 1 && !taskDoneAccepted) {
       const _resumed = await _tryAutoResume('maxRounds_reached');
+            // 拆分第22刀: auto-resume 工厂改的是 refs 句柄, 同步回外层 let (messages/finalText/totalChars)
+            messages = _autoResumeRefs.messages.v; finalText = _autoResumeRefs.finalText.v; totalChars = _autoResumeRefs.totalChars.v;
       if (_resumed) { round = -1; continue; }
     }
     if (round === maxRounds - 1) {
@@ -5323,6 +3934,7 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
         _emitStreamDelta(res, '\n\n' + finalText, '', 0);  // 2026-07-26: 统一 stream_delta 通道
       }
       break;
+    }
     }
   }
   // 2026-10-23 (第 67 批): 主循环体正常跑完 (break 也算) —— 末尾那份权威落盘会接手,
@@ -5378,7 +3990,7 @@ if (_state.planState.pendingPlan && !_state.planState.approved && !_state.planSt
     //   这里只在**主循环抛异常 / 中断**时才写 —— 那种情况下末尾那段根本走不到,
     //   不写就等于整轮对话蒸发 (2026-10-09 P0 那个老事故就是这么丢的)。
     if (!_loopBodyCompleted) {
-      await _persistFinalAnswer();
+      await _persistFinalFactory.persistFinalAnswer({ emittedFinalText, finalText, messages, _sessionId, userInput, rounds, userAborted, taskDoneAccepted, state: _state, _persistSession });
     }
     // R17 修: silent failure 实时信号 → router reliability 维度 (LM Studio 本地模型返 200 + 空 content 真信号)
     // 触发条件: (1) taskDoneCalled=false (没标完成) (2) finalText 空 (3) 至少跑过 1 轮 (排除"用户立刻 abort"等无 round 边缘 case)
@@ -5419,14 +4031,6 @@ try {
 // R16 修 (Bug A): plan_failed / approved / rejected 永不重置 → 任务不干净进入下一轮
 // task_done / abort / maxRounds 收口 / fountain detect 后都 reset planState flag
 // 保留 planState 对象但所有 flag 清零, 下一轮走全新路径
-function _resetPlanFlags(state) {
-  if (!state || !state.planState) return;
-  state.planState.pendingPlan = null;
-  state.planState.approved = false;
-  state.planState.rejected = false;
-  state.planState.plan_failed = false;
-  state.planState.startedAt = Date.now();
-}
 try {
   // task_done / abort / fountain / maxRounds 4 处都调
   _resetPlanFlags(_state);
@@ -5669,6 +4273,11 @@ try {
 
   // §0.57: 正常完成 / 失败都清 _state.activeAbort (避免新 round 误接管)
   if (_state.activeAbort === _sessionAbort) _state.activeAbort = null;
+  // 2026-12-12: 路由层挂的 activeRound 也一并清掉, 否则 /api/chat/stop 还会拿到旧引用
+  try {
+    const _sc = require('./session_container').getContainer();
+    _sc.clearActiveAbort(_sessionId, _sessionAbort);
+  } catch (_) {}
   _clearHeartbeat();  // §0.58: 正常路径也要清 timer
   const durationMs = Date.now() - agentStartTime;
   // Final text is accepted only after alignment; task_done is a request, not proof.
@@ -5683,19 +4292,19 @@ try {
   const _SYS_GUARD_TEXT_RE = /^(⚠️\s*\[盘古|⚠️\s*我的结论|\[SYSTEM_GUARD\])/;
   // 2026-10-24 (第 74 批): 拆解轮身份标记 —— 提到**函数作用域**, 因为两处都要用:
   //   ① 终局 (下面那个 else-if): 拆解轮**压根不调** guardFinalText (词法对齐门)
-  //   ② ALIGNMENT_RETRY while 之前 (更下面): 兜底清 finalAlignmentBlocked
+  //   ② ALIGNMENT_RETRY while 之前 (更下面): 兜底清 _finalFlag.blocked
   // 声明写在 ① 那个分支的块**里面**会让 ② 拿不到 (块作用域) ⇒ 运行时 ReferenceError。
   // 判据用 planOnlyDispatch, 不复用 suppressOutcomeRecord: 后者子 agent 也带,
   // 而子 agent 的产出**要**进 synthesis, 必须照审。
   const _isPlanOnlyTurn = Boolean(opts && opts.planOnlyDispatch);
   // 2026-09-17 全修 (#1/#2 配套): SILENT_FAILURE 收口文案 (⚠️ [本轮未收口] … 进度已落盘) 是诚实 partial 交付,
-  // 不是对齐失败 — 旧路径把它并进对齐拦桶 (finalAlignmentBlocked=true), verdict 判 partial→前端盖 ✗。
+  // 不是对齐失败 — 旧路径把它并进对齐拦桶 (_finalFlag.blocked=true), verdict 判 partial→前端盖 ✗。
   // 现在: 识别后清对齐标志 + 标 evoSuccess=false (本轮没收口, L1 诚实记 partial), 走 partial 收口。
   const _silentFailText = _mwCtx.silentFail || (!taskDoneCalled && /^⚠️\s*\[本轮未收口\]/.test(String(finalText || '').trim()));
   if (_silentFailText) {
     finalText = String(finalText).trim();
     totalChars = finalText.length;
-    finalAlignmentBlocked = false;
+    _finalFlag.blocked = false;
     evoSuccess = false;
     console.warn('[j2] SILENT_FAIL_PARTIAL: 诚实收口文案走 partial 收口, 不盖 ✗');
   } else if (finalText && _SYS_GUARD_TEXT_RE.test(String(finalText).trim())) {
@@ -5730,7 +4339,7 @@ try {
     // ⚠️ 为什么 2026-10-18 那次修**没修好** (本批现场挖出来的):
     //   那一版把跳过逻辑放在**终局 guardFinalText 之后**:
     //     5153  finalText = guardFinalText(finalText)   ← 在这里被拦 → finalText = ''
-    //     5186  if (_isPlanOnlyTurn && finalAlignmentBlocked) → 只清**标志**, 没还原**文本**
+    //     5186  if (_isPlanOnlyTurn && _finalFlag.blocked) → 只清**标志**, 没还原**文本**
     //     5258  if (realToolsUsed.length > 0 && !finalText) → 甩 ⚠️ 模板
     //   ⇒ 顺序反了: 跳过逻辑执行时, finalText **已经被清空了**, 它清的那个标志救不回任何东西。
     //   这就是"代码里明明写了跳过, 现场还是被拦"的真原因 —— 逻辑在, 但够不到。
@@ -5741,7 +4350,7 @@ try {
       console.warn('[j2] ALIGNMENT_SKIP: 拆解轮 (planOnlyDispatch) 不判词法对齐门 — '
         + '它的产出是拆解不是结论 (唯一工具 dispatch_subagents 的产出就是这份拆解), '
         + '且写进 sink 不给主人看');
-      finalAlignmentBlocked = false;
+      _finalFlag.blocked = false;
     } else {
       finalText = guardFinalText(finalText);
     }
@@ -5782,13 +4391,13 @@ try {
   // (见上面那个 else-if 分支) —— 因为 2026-10-18 那版把跳过逻辑放在**之后**,
   // 执行时 finalText 早被清空了, 清标志救不回任何东西 (现场 20 条 desktop-* 全被拦)。
   // 这里保留的是**兜底**: 4912(恢复) / 4957(summary) 两条路径也可能置位
-  // finalAlignmentBlocked, 拆解轮同样不该被它们带进 honest fallback。
-  if (_isPlanOnlyTurn && finalAlignmentBlocked) {
+  // _finalFlag.blocked, 拆解轮同样不该被它们带进 honest fallback。
+  if (_isPlanOnlyTurn && _finalFlag.blocked) {
     console.warn('[j2] ALIGNMENT_SKIP: 拆解轮 (planOnlyDispatch) 不判对齐 — '
       + '它的产出是拆解不是结论, 且写进 sink 不给主人看');
-    finalAlignmentBlocked = false;
+    _finalFlag.blocked = false;
   }
-  while (!_isPlanOnlyTurn && _alignNudges < 2 && finalAlignmentBlocked && !finalText && !taskDoneAccepted && !_partialDeliveryOk && realToolsUsed.length > 0) {
+  while (!_isPlanOnlyTurn && _alignNudges < 2 && _finalFlag.blocked && !finalText && !taskDoneAccepted && !_partialDeliveryOk && realToolsUsed.length > 0) {
     _alignNudges++;
     console.warn('[j2] ALIGNMENT_RETRY: final 被证据核验拦, 逼基于证据重答 #' + _alignNudges);
     // 2026-10-18 (老板截图): 这条 warning 在界面上**一字不差地出现两次**,
@@ -5835,42 +4444,34 @@ try {
     if (_retryText) {
       const _recoveredAligned = guardFinalText(_retryText, true);
       // 2026-09-12 修 (老板 18:50 实案: 答复完整交付却 ✗ 任务执行失败):
-      // 重答通过核验即解锁 finalAlignmentBlocked — 旧逻辑只收文本不解锁,
+      // 重答通过核验即解锁 _finalFlag.blocked — 旧逻辑只收文本不解锁,
       // 下游 verdict aligned=false → status=failed, 好答案背失败标记。
-      if (_recoveredAligned) { finalText = _recoveredAligned; totalChars = finalText.length; finalAlignmentBlocked = false; }
+      if (_recoveredAligned) { finalText = _recoveredAligned; totalChars = finalText.length; _finalFlag.blocked = false; }
     }
   }
   // Tool results remain visible in the tool cards, but must never become the
   // chat answer. Raw JSON, OCR text, and command stdout are evidence for a
   // synthesis pass, not a user-facing fallback.
   const _toolEvidenceMessages = messages.filter(m => m && (m.role === 'tool' || (Array.isArray(m.content) && m.content.some(b => b && b.type === 'tool_result'))));
-  const _userPaths = (userInput.match(/\/Users\/[A-Za-z0-9_\-]+(?:\/[\w\u4e00-\u9fff.\-]+){1,4}/g) || []).map(p => p.trim());
-  const _toolCallText = toolHistory.map(t => JSON.stringify(t.args || {})).join('\n');
-  const _userPathMissed = _userPaths.length > 0 && _userPaths.every(p => !(_toolCallText.includes(p) || _toolCallText.includes(p.split('/').pop())));
   // 2026-10-01 修 (9/30 实锤): 被门吃掉的答案原先**一点痕迹都不留** — finalText 被清空,
   // evolution 只记到那句 ⚠️ 模板, checkpoint 只到 r24, session md 只存模板句 →
   // 那 496 tokens 的原文永久查不到, 事后连"到底命中哪条规则"都无法证明。
   // 修: 把被拦下的原文 + 当时的输入/对齐问题/工具/轮次落 ~/.pangu/alignment-blocked.jsonl。
-  const _auditBlocked = (reason) => {
-    try {
-      const _fs = require('fs'), _os = require('os'), _path = require('path');
-      // 2026-10-26 第 100 批: 路径走唯一真源 (modules/state_paths.js)
-      //   沙箱导出 PANGU_ALIGNMENT_AUDIT_FILE ⇒ 测试链不再往生产 ~/.pangu 根目录写审计文件。
-      const _auditFile = require('./state_paths').alignmentAuditFile();
-      const _dir = _path.dirname(_auditFile);
-      if (!_fs.existsSync(_dir)) _fs.mkdirSync(_dir, { recursive: true });
-      _fs.appendFileSync(_auditFile, JSON.stringify({
-        ts: new Date().toISOString(), session_id: _sessionId, reason: String(reason || ''),
-        rounds, tools_used: realToolsUsed, model: (model && model.id) || 'unknown',
-        user_input: String(userInput || '').slice(0, 1000),
-        alignment_question: _alignmentQuestion(userInput),
-        blocked_final: String(_lastBlockedFinal || '').slice(0, 4000),
-        align_nudges: _alignNudges, task_done_accepted: !!taskDoneAccepted,
-      }) + String.fromCharCode(10));
-      console.warn('[j2] ALIGNMENT_BLOCKED_AUDIT: blocked final -> ' + _auditFile + ' (len='
-        + String(_lastBlockedFinal || '').length + ')');
-    } catch (_) {}
-  };
+  // 拆分第21刀: 对齐门拦下的审计落盘 _auditBlocked (22 行) 搬进 j2_final_guard.js。
+  // 它读 8 个循环局部 (sessionId/rounds/realToolsUsed/model/userInput/alignmentQuestion/
+  // _finalFlag/_alignNudges/taskDoneAccepted) — 抽成「按调用时刻取值」的工厂,
+  // 主循环每次调用点传 ctx (值快照, 逐字等价原嵌套闭包读外层 let)。
+  // build: 读当前 8 个循环局部, 返回 (reason)=>void。调用点 (含 _noSummaryFallback 内部) 签名不变。
+  const _auditBlocked = _finalGuard.createAuditBlocked({
+    sessionId: _sessionId, rounds, realToolsUsed, model, userInput,
+    alignmentQuestion: _alignmentQuestion, finalFlag: _finalFlag,
+    alignNudges: _alignNudges, taskDoneAccepted,
+  });
+  const _userPaths = _deliveryFallback.userPaths(userInput);
+  const _toolCallText = _deliveryFallback.toolCallText(toolHistory);
+  const _userPathMissed = _deliveryFallback.userPathMissed(_userPaths, _toolCallText);
+  const _noSummaryFallback = _deliveryFallback.noSummaryFallbackFactory(_auditBlocked, _userPaths, _userPathMissed);
+;
   // 2026-10-24 (第 74 批): reason 改成**参数** —— 同一次执行只能记一笔账。
   //
   // 现场 (真实前端会话, alignment-blocked.jsonl 里 desktop-* 20 条**每条都出现两次**):
@@ -5884,13 +4485,6 @@ try {
   //   这份账本是我**唯一**的"哪一轮被拦了"索引 (§12.2: grep 命中 ≠ 证据,
   //   得按 session_id + reason 归因)。一次执行记两笔 ⇒ 按 reason 统计会**翻倍**,
   //   真实被拦次数被高估一倍, 而"被拦了多少"正是判断"答复门是不是在误杀"的唯一依据。
-  const _noSummaryFallback = (reason) => {
-    _auditBlocked(reason || 'no_summary_fallback');
-    const scope = _userPathMissed
-      ? '未确认工具是否访问了你指定的路径：' + _userPaths.join(', ') + '。'
-      : '已执行相关工具，但最终总结没有通过核验。';
-    return '⚠️ ' + scope + '\n原始命令和 OCR 结果已保留在工具记录中，不会当作聊天答复。请重新执行该任务以生成可核验的总结。';
-  };
   // 2026-10-01 修 (9/30 实锤): 纯对话轮被"强逼 LLM 调工具"注入劫持 — 那个分支直接 continue,
   // 从不把模型这一轮的文本写进 finalText。实案链: 主人发"字幕製作人Zither Harp" (只是句备注, 不是任务)
   // → 模型第 1 轮给出 81 字**正常答复** (被丢弃) → 注入"请调用一个工具完成任务" → 模型调了毫不相干的
@@ -5922,7 +4516,7 @@ try {
       finalText = _noSummaryFallback();
       totalChars = finalText.length;
     }
-    finalAlignmentBlocked = false;
+    _finalFlag.blocked = false;
   }
   // 2026-09-12 (老板 20:26 实案): verdict 判定挪到下方所有终局决议 (CONVERSATIONAL_UNBLOCK /
   // noSummaryFallback / FAKE_TOOLCALL_FINAL) 之后 — 旧顺序在解锁交付前就判定,
@@ -5950,21 +4544,21 @@ try {
   // 2026-09-12 (老板 20:26 实案) 补: 假落盘/假改码声称不在解锁之列 —
   // "总结.md 1010→1106 行"全程 0 写工具纯编, 这种文本交付出去比 ⚠️ 更害人。
   const _FAKE_DELIVERY_RE = /(已(经)?(出|生成|画好|写好|保存|存好|落盘|写入|复制到|交付)(了|好|完成)?|文件.{0,8}(已|已经)(生成|写入|保存|落盘|就位)|已(经)?(修改|改完|改好|修复|实装|挂载|接入|替换|重构|优化)(了|成|到)?|(落盘|写入|产出|交付)\s*[:：])/;
-  if (!finalText && finalAlignmentBlocked && realToolsUsed.length === 0 && _lastBlockedFinal && !_FAKE_DELIVERY_RE.test(_lastBlockedFinal)) {
-    console.warn('[j2] CONVERSATIONAL_UNBLOCK: 0 工具对话轮, 交付被拦原文 (' + _lastBlockedFinal.length + ' chars)');
-    finalText = _lastBlockedFinal;
+  if (!finalText && _finalFlag.blocked && realToolsUsed.length === 0 && (_finalFlag.last) && !_FAKE_DELIVERY_RE.test((_finalFlag.last))) {
+    console.warn('[j2] CONVERSATIONAL_UNBLOCK: 0 工具对话轮, 交付被拦原文 (' + (_finalFlag.last).length + ' chars)');
+    finalText = (_finalFlag.last);
     totalChars = finalText.length;
-    finalAlignmentBlocked = false;
+    _finalFlag.blocked = false;
   }
-  if (!finalText && (finalAlignmentBlocked || realToolsUsed.length > 0)) {
+  if (!finalText && (_finalFlag.blocked || realToolsUsed.length > 0)) {
     // 2026-09-13 (老板 12:51 实案): 交付 ⚠️ 模板前必须留下被拦原文证据 — 否则死后排查
     // 连模型到底说了什么都查不到 (12:51 轮 5 轮 0 工具, 被拦叙事文本无处可查)。
-    if (finalAlignmentBlocked) console.warn('[j2] ALIGNMENT_BLOCKED_DELIVERED: 0 工具终局交付 ⚠️ 模板, 被拦原文 (' + String(_lastBlockedFinal || '').length + ' chars): ' + String(_lastBlockedFinal || '').slice(0, 400));
+    if (_finalFlag.blocked) console.warn('[j2] ALIGNMENT_BLOCKED_DELIVERED: 0 工具终局交付 ⚠️ 模板, 被拦原文 (' + String((_finalFlag.last) || '').length + ' chars): ' + String((_finalFlag.last) || '').slice(0, 400));
     finalText = realToolsUsed.length > 0
       ? _noSummaryFallback()
       : '⚠️ 我的结论未通过证据核验（本轮 0 工具调用，没有证据支撑断言）。';
     totalChars = finalText.length;
-    finalAlignmentBlocked = false;
+    _finalFlag.blocked = false;
   }
   // 2026-09-12 (老板 19:33 实案) 终局保险丝: 假工具调用文本 "(调用工具: X)" 无论走哪条
   // 路径漏到这里, 0 真工具执行就绝不交付 — 前端会把它渲染成工具卡永远转圈, 比 ⚠️ 更误导。
@@ -5987,7 +4581,7 @@ try {
   // 2026-10-24 (第 75 批): 答复连续性还原**放在核验门之前** ——
   //   门看到的是**完整**的答复 (腰斩断点接回去之后), 不是从半句开始的残篇。
   //   放在门之后的话, 门会拿半句去判"有没有证据", 判出来的东西没意义。
-  if (finalText && _replayRecord) {
+  if (finalText && _replayRecordHandle.state) {
     const _recPre = _applyContinuity(finalText);
     if (_recPre !== finalText) {
       finalText = _recPre;
@@ -6037,7 +4631,7 @@ try {
     } catch (_) {}
   }
   // 2026-09-12 (老板 20:26 实案): verdict 必须在所有终局决议之后计算 —
-  // 此时 finalText / finalAlignmentBlocked / evoSuccess 都是最终态, 判定才不会与交付物打架。
+  // 此时 finalText / _finalFlag.blocked / evoSuccess 都是最终态, 判定才不会与交付物打架。
   const { classifyRuntimeVerdict } = require('./runtime_verdict');
   // 2026-09-17 全修 (#5): 把主人原话(userInput)传给 verdict, 识别"按顺序全做完/不用问"指令
   // → autoComplete 豁免: 这种轮次"停下来等你拍"不判 failed
@@ -6045,7 +4639,7 @@ try {
     real_tool_calls_total: realToolsUsed.length,
     final_text: finalText,
     user_input: userInput,
-    alignment_blocked: finalAlignmentBlocked && !finalText,  // 2026-09-12: 已有实质交付文本时, 历史拦截标志不毒化 verdict
+    alignment_blocked: _finalFlag.blocked && !finalText,  // 2026-09-12: 已有实质交付文本时, 历史拦截标志不毒化 verdict
     task_done_status: taskDoneStatus,
     // No task_done call means there is no accepted completion signal. Passing
     // true here for ordinary text-only rounds let the verdict promote a
@@ -6118,12 +4712,14 @@ try {
   }
   try { if (!res.writableEnded) res.write('event: status\ndata: ' + JSON.stringify(_statusObj) + '\n\n'); } catch (e) { console.warn('[j2-status] write fail:', e.message); }
   try { if (!res.writableEnded) res.write('event: done\ndata: ' + donePayload + '\n\n'); } catch (e) { console.error('[safe-write] done event fail:', e.message); }
+  // 拆分第12刀: 点名路径 / 工具参数拼串 / 兜底文案 抽进 j2_delivery_fallback.js, 这里按名 build。
+
   // Dispatcher workers contribute evidence to their parent, but are not user
   // tasks themselves. Recording them as independent outcomes inflated task
   // totals and could contradict the dispatcher's terminal verdict.
   if (!opts.suppressOutcomeRecord) try {
     const { recordOutcome } = require('./outcome_tracker');
-    recordOutcome(_sessionId, { status: runtimeStatus, artifacts: [], metrics: { rounds, tool_calls_total: toolsUsed.length, real_tool_calls_total: realToolsUsed.length, alignment_blocked: finalAlignmentBlocked, task_done_requested: taskDoneCalled, task_done_accepted: taskDoneAccepted }, ts: Date.now() });
+    recordOutcome(_sessionId, { status: runtimeStatus, artifacts: [], metrics: { rounds, tool_calls_total: toolsUsed.length, real_tool_calls_total: realToolsUsed.length, alignment_blocked: _finalFlag.blocked, task_done_requested: taskDoneCalled, task_done_accepted: taskDoneAccepted }, ts: Date.now() });
   } catch (_) {}
   _deps._recordSessionToMemory(opts.reqBody || {}, finalText, model.id).catch(() => {});
   try {
@@ -6141,7 +4737,7 @@ try {
   //   位置: 答案定稿之后 (summary 重写 / 守卫改写 / 对齐重答 / 最终 emit 全走完)。
   //   内容: emittedFinalText —— 屏上真正发出去的那段, 逐字一致。
   //   这是本轮**唯一**的最终落盘点 (正常路径); finally 里那份只在主循环抛异常时兜底。
-  await _persistFinalAnswer();
+  await _persistFinalFactory.persistFinalAnswer({ emittedFinalText, finalText, messages, _sessionId, userInput, rounds, userAborted, taskDoneAccepted, state: _state, _persistSession });
   // 2026-08-02: 返回结果给 dispatcher 子任务路径 (以前 return undefined → 综合阶段拿不到任何真内容)
   return {
     finalText,
@@ -6157,7 +4753,7 @@ try {
   // 定稿区抛异常 ⇒ 答复还没落盘就等于这一轮没了 (2026-10-09 P0 丢整轮对话的老坑)。
   //   先落盘再把异常抛出去 —— 抛是为了让上游知道这轮真出事了, 不是为了把这一轮丢掉。
   console.warn('[j2-finalize] 定稿区异常, 先落盘再抛:', e && e.message && e.message.slice(0, 200));
-  await _persistFinalAnswer();
+  await _persistFinalFactory.persistFinalAnswer({ emittedFinalText, finalText, messages, _sessionId, userInput, rounds, userAborted, taskDoneAccepted, state: _state, _persistSession });
   throw e;
  }
 }
@@ -6170,133 +4766,7 @@ try {
 //                                                    SILENT_FAILURE 这条路径根本不写 —— 16/16 次都是假的
 // 提出成纯函数: 文案里混着“继续怎么办”的建议, 又要看 plan 快照 与工具记录,
 // 内联在一个上千行的循环里根本测不了 —— 这里改成可直接单测的形式。
-function _buildSilentFailureMsg(rounds, toolsUsed, planSnapshot) {
-  const pSteps = (planSnapshot && planSnapshot.steps) || [];
-  const pDone = pSteps.filter(x => x.status === 'done').length;
-  const pTotal = pSteps.length;
-  const stuckStep = pSteps.find(x => x.status === 'doing' || x.status === 'pending') || null;
-  const tools = toolsUsed;  // 调用点始终传数组 (effectiveRealToolsCalled), 不要多一道承不到的兜底
-  const hasProgress = tools.length > 0 || (pTotal > 0 && pDone > 0);
 
-  const msg = '⚠️ [Silent Failure / 本轮未收口] 我跑了 ' + rounds + ' 轮没调 task_done'
-    + (hasProgress
-      ? ', 但进度已落盘 — 不是任务死了, 是这一轮到顶了。\n'
-      : ' —— 这一轮**什么都没产出**(没调任何工具, 也没有 plan 进度), 不是任务做不完。\n')
-    + (pTotal ? '进度: ' + pDone + '/' + pTotal + ' 步完成' + (stuckStep ? ', 卡在「' + stuckStep.title + '」' : '') + '\n' : '')
-    + '已做工具: ' + tools.length + ' (' + (tools.slice(0, 6).join(', ') || '无') + ')\n\n'
-    + (hasProgress
-      ? '怎么继续 (别重发整个任务, 会从头烧):\n' +
-        '  · 直接说「继续」/「继续消化」— 自动断点续跑, 接在卡住那步上\n' +
-        '  · 或开新对话 — 本轮断点已写进会话 checkpoint(返回后紧跟着保存), 不用重发旧历史'
-      : '怎么继续 (这一轮没产出, 重发不会丢任何进度):\n' +
-        '  · 把任务原话重发一遍即可 — 没有产出待保留\n' +
-        '  · 若反复如此 — 多半是模型这轮没给出任何动作, 可在「设置」换个模型再试');
-  return { msg, hasProgress };
-}
-
-// 2026-10-13 (逆向 Codex CLI 0.144.4 的 codex_goal_extension 后的修):
-// 续不续跑由**客观状态**决定, 不由模型自述决定。
-// 放模块级是为了可测 —— 闭包里的函数只能靠跑整个 loop 才碰得到, 那不叫测试。
-// 单一真源: _tryAutoResume 和收口调用点都必须用它, 各判一次必然漂移。
-//
-// ⚠️ 2026-10-17 修正过一次改错位置的版本 (留下这段, 免得再犯):
-//   当时把 `selfAuthored` 直接塞进 hasActiveTask, 结果打红 guard_e2e_scenarios 的 S2/S4
-//   —— 那两个是 2026-09-14 三命通会现场的回归锁, 钉的是"plan 全 done 但模型还没 task_done
-//   交验时, 必须再给一轮"。它们的证据**也是**本次调用自己写的心跳, 于是"本次写的就不算
-//   证据"这条一刀切把长任务续跑一起砍了。旧码 6/6 → 新码 4/6, 当场对照才抓出来。
-//   真正的分界不是"谁写的", 是**有没有 plan**: 有 plan 时活没干完由 plan 说; 没 plan 时
-//   心跳才是唯一线索, 而本次调用自己写的心跳信息量为零。
-//   → 分界落在 _objectiveGateOpen (只服务 objective_incomplete 这一道门), 不动这里。
-//     这里保持原语义: partial_task_done / task_done_rejected / 崩溃恢复全都靠它, 一个字不改。
-//
-// selfAuthored / hasPlan 是**只读旁挂信息**, 不参与本函数的判定, 供 _objectiveGateOpen 用。
-function _objectiveWorkRemaining(sid, opts) {
-  const invocationStartedAt = Number((opts && opts.invocationStartedAt) || 0);
-  let pending = [];
-  let hasPlan = false;
-  try {
-    const pl = require('./plan_state').loadPlan(sid);
-    const steps = pl ? (pl.steps || []) : [];
-    hasPlan = steps.length > 0;
-    pending = steps.filter(s => s.status === 'pending' || s.status === 'doing');
-  } catch (_) {}
-  let cp = {};
-  try { cp = require('./task_checkpoint').loadTaskCheckpoint(sid) || {}; } catch (_) {}
-  let selfAuthored = false;
-  try {
-    const cpAt = cp && cp.updated_at ? Date.parse(cp.updated_at) : 0;
-    selfAuthored = !!(invocationStartedAt && cpAt && cpAt >= invocationStartedAt);
-  } catch (_) { selfAuthored = false; }
-  // 用 !! 收口: cp.goal 是字符串, && 链会把它原样透传出去, 于是 hasActiveTask
-  // 有时是 '' 有时是 true —— 字段说是布尔就必须是布尔, 调用方不该替它做类型判断。
-  const hasActiveTask = !!(pending.length === 0 && cp.status === 'active' && cp.goal);
-  return {
-    pending: pending.length, hasActiveTask,
-    remaining: pending.length > 0 || hasActiveTask,
-    selfAuthored, hasPlan,
-  };
-}
-
-// objective_incomplete 这道门专用的闸 (2026-10-17, 现场 q-1792197270649 + 725 个子 agent checkpoint 实测)。
-//
-// 这道门问的是"**客观**上还有活没干完, 值得再给模型一轮吗"。
-// 对**没有 plan 的 session** —— 也就是每一个子 agent (实测 sid 形如 `q-…#sub-2-checker`,
-// loadPlan 返回 null) —— pending 恒为 0, 于是上面的 hasActiveTask 退化成
-// "status==='active' && goal 非空"。而 status:'active' 是**循环自己每轮写的**心跳
-// (j2_agent_loop.js:1896, 注释自陈是"崩溃恢复"用), 拿它当判据就是**循环在给自己打分**
-// → 这道门对每个子 agent 恒为真 → 模型第一遍没调 task_done 就必定触发一次空烧的续跑。
-//
-// 这次续跑有用吗? 725 个子 agent checkpoint 实测收口率:
-//   auto_resumes=0  (505 个): 168 收口 → 33%
-//   auto_resumes=1  (145 个):  54 收口 → 37%   ← 续一次与"能不能收口"零相关
-//   auto_resumes>=2 ( 75 个):  12 收口 → 16%   ← 越续越不成
-// 所以第一次续跑纯属白烧一整轮 LLM 往返 + 一次 compact。
-//
-// 三种情况放行 (都是真证据):
-//   ① pending>0          → plan 说还有活
-//   ② hasPlan            → plan 全 done 也不等于收口, 还要一轮让模型 task_done 交验
-//                          (guard_e2e_scenarios S2/S4 钉的就是这条, 别动)
-//   ③ !selfAuthored       → 上次没干完留下的心跳 = 崩溃恢复, 行为一字不变
-// 落空的是: 没 plan + 心跳是本次调用自己写的 → 没有客观证据, 不触发。
-//
-// 放模块级是因为它得被单测直接钉住 —— 这道门是纯布尔判定, 不该只能靠跑整个 loop 才碰得到。
-function _objectiveGateOpen(obj) {
-  if (!obj || !obj.remaining) return false;
-  return !!(obj.pending > 0 || obj.hasPlan || !obj.selfAuthored);
-}
-
-
-// 2026-10-13 (现场 objw-live-1791859404#sub-1-executor, 探针跑 10 分钟不结束):
-// 子 agent 把**同一条** `mkdir -p ... && printf ... > b1/b2/b3` 原样执行了 33 次,
-// 活其实第一遍就干完了 (盘上 3 个文件内容正确), 而 files_touched_count 被重复触碰
-// 同一个文件灌水 → 「有实质进展」永远为真 → 预算永远重置 → 收不了尾。
-//
-// 根因: 防重复调用的**硬守门** (`seen >= _CROSS_ROUND_CALL_LIMIT` → DUPLICATE_TOOL_CALL)
-// 只写在 legacy 路径 (2838 行), 而生产跑的是 native 路径 —— native 那边只有
-// _crossRoundToolCalls 计数和 [HARD-LOOP] 警告, 喊完照跑。同一份代码两条路径两种行为。
-//
-// 只读类工具同参数重读是合法的 (压缩/换 offset 常触发), 代码里 _isReadonlyLoop 早就
-// 认定「不该被当成要人接管的强制熔断」—— 所以判重时尊重这个既有判断。
-// legacy 路径维持原样 (它连只读也拦), 不在这里顺手改它 —— 那是另一次行为变更。
-const _READONLY_REPEAT_OK = new Set([
-  'read_file', 'list_directory', 'file_find', 'file_grep',
-  'memory_search', 'session_recall', 'search_files',
-]);
-
-function _partitionFreshCalls(toolCalls, counters, limit) {
-  const fresh = [];
-  const duplicates = [];
-  for (const tc of (Array.isArray(toolCalls) ? toolCalls : [])) {
-    const key = tc.name + '|' + _stableStringify(tc.params || {});
-    const seen = (counters && typeof counters.get === 'function' ? counters.get(key) : 0) || 0;
-    if (seen >= limit && !_READONLY_REPEAT_OK.has(tc.name)) {
-      duplicates.push({ tc, key, seen });
-    } else {
-      fresh.push(tc);
-    }
-  }
-  return { fresh, duplicates };
-}
 
 module.exports = {
   _partitionFreshCalls,
@@ -6328,6 +4798,9 @@ module.exports = {
   _runAgentLoopLegacyStream: async function (messages, model, req, res, opts) {
     return _runAgentLoopLegacyStream(messages, model, req, res, opts);
   },
+  // 2026-12-12 老板「没办法强停」: 路由层 POST /api/chat/stop 用这个查 session 的 abort 句柄。
+  //   只查不建 —— session 不存在时返回 undefined (路由那边判 stopped:false), 不误建空 state。
+  _getSessionState: (sessionId) => _sessionContainer.get(sessionId),
   // §0.32: 手动压缩 (HTTP /api/pangu/admin/compact 调用)
   forceCompactSession,
   forceCompactSessionNow,

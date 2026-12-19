@@ -128,7 +128,9 @@ test('接线静态守卫 (防回退): error_codes 钩子 + j2 入口注入 + 结
   assert.ok(j2.includes("recordLesson(_sessionId, 'EMPTY_CONTENT_ROUND'"), '缺空轮教训入账');
   assert.ok(j2.includes("recordLesson(_sessionId, 'WAIT_INSTRUCTION'"), '缺等指示教训入账');
   assert.ok(j2.includes("recordLesson(_sessionId, 'PLAN_INCOMPLETE'"), '缺 plan 未完成教训入账');
-  assert.ok(j2.includes("wrapToolResultWithHooks(tc.name, tc.params || {}, async (params) => TOOLS[tc.name]({ context: { user: 'feng', sessionId }, params }), { sessionId })"), '主执行路径未传 sessionId 给账本');
+  // 拆分第14刀: 主执行路径 _execToolWithPermission 搬进 j2_tool_exec.js, 这里读那个文件核 sessionId 传递。
+  const j2tool = fs.readFileSync(path.join(__dirname, '../modules/j2_tool_exec.js'), 'utf8');
+  assert.ok(j2tool.includes("wrapToolResultWithHooks(tc.name, tc.params || {}, async (params) => TOOLS[tc.name]({ context: { user: 'feng', sessionId }, params }), { sessionId })") && j2tool.includes("_role_denied_count: _deny.count"), '主执行路径 (j2_tool_exec) 未传 sessionId 给账本');
   // 旧账本快照注入前必须剥除 (防多请求累积)
   assert.ok(j2.includes("m.content.startsWith('# 任务账本')"), '缺旧账本快照剥除');
 });
@@ -163,7 +165,9 @@ test('P1a 静态守卫: task_done 账本对账验收接线 (防回退)', () => {
   assert.ok(j2.includes('TASK_DONE_LEDGER_REJECT'), '缺账本对账拒收分支');
   assert.ok(j2.includes('_taskDoneLedgerMiss'), '缺账本对账计算');
   assert.ok(j2.includes('[j2-volume] plan 骨架已生成'), 'P1b 缺体量预检 plan 骨架');
-  assert.ok(j2.includes('_resumeLedgerText'), 'P2b 缺续跑账本重注');
+  // 拆分第22刀: 续跑账本重注 (_resumeLedgerText / renderLedgerForSession) 搬进 j2_auto_resume.js。
+  const j2ar = fs.readFileSync(path.join(__dirname, '../modules/j2_auto_resume.js'), 'utf8');
+  assert.ok(j2ar.includes('_resumeLedgerText'), 'P2b 缺续跑账本重注 (j2_auto_resume)');
   const ps = fs.readFileSync(path.join(__dirname, '../pangu-single.js'), 'utf8');
   assert.ok(ps.includes('_ledgerSessionId'), 'P2a legacy 执行链未接账本 sessionId');
   const sc = fs.readFileSync(path.join(__dirname, '../modules/scheduler.js'), 'utf8');

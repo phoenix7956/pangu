@@ -479,7 +479,9 @@ async function probeContextLength(m) {
   const cachedInfo = modelRegistry.getModelInfo(m.id);
   // 可信来源: L1 厂商 models API / L2 本地真值 / L0 网关400真上限 / provider-models-api 官方值.
   // L5 (模型自报) 会答错 → 不单独可信, 只在没有任何可信值时兜底.
-  const trustedSources = ['L1-models-field', 'L2-lmstudio', 'L2-ollama', 'L0-gateway-upper', 'provider-models-api', 'cache'];
+  // L3-input-probe / L3-chat-probe 也是真 probe 出来的 token 值 (probeContextLength 写 registry 时带 measure: v2-tokens),
+  // 2026-12-18 (老板截图): 补进白名单, 否则已 probe 过的 L3 值会被当成 stale 反复重探。
+  const trustedSources = ['L1-models-field', 'L2-lmstudio', 'L2-ollama', 'L0-gateway-upper', 'provider-models-api', 'L3-input-probe', 'L3-chat-probe', 'cache'];
   const cachedTrusted = cached && cachedInfo && (cachedInfo.measure === 'v2-tokens' || trustedSources.includes(cachedInfo.source));
   if (cachedTrusted) {
     return { context_length: cached, source: 'cache' };

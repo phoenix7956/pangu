@@ -428,7 +428,8 @@ function formatGuaFirstBlock(gua) {
   return GUA_BLOCK_HEAD + '\n'
     + '本卦: ' + gua.gua_name + ' ' + (gua.symbol || '') + ' (' + (gua.upper_trigram || '') + '上' + (gua.lower_trigram || '') + '下)「' + (gua.gua_ci || '') + '」'
     + ' | 动爻: ' + (gua.yao_name || ('第' + gua.moving_yao + '爻')) + '「' + (gua.moving_yao_ci || '') + '」' + zhi + zong + cuo + '\n'
-    + (gua.infer ? (' | 推理内核: 阳' + gua.infer.阳爻数 + '阴' + gua.infer.阴爻数 + ' 体用' + gua.infer.体用.关系 + ' → 决策「' + gua.infer.决策 + '」 ' + gua.infer.决策依据 + '\n') : '')
+    + (gua.infer ? (' | 推理内核: 阳' + gua.infer.阳爻数 + '阴' + gua.infer.阴爻数 + ' 体用' + gua.infer.体用.关系 + ' → 决策「' + gua.infer.决策 + '」 ' + gua.infer.决策依据
+      + (gua.infer.变卦方向 ? ' | 变卦' + gua.infer.变卦方向 : '') + '\n') : '')
     + (gua.transition ? (' | 384爻转移: ' + gua.transition.from.name + '·' + gua.transition.yao_pos_name + '动(' + gua.transition.yao_name + ') → ' + gua.transition.to.name + ' (' + gua.transition.to.binary + ')\n') : '')
     + xiangLine
     + '五行: ' + (gua.wuxing || '') + ' | 动爻五行: ' + (gua.yao_wuxing || '') + ' (' + (gua.wuxing_rel || '') + ') | 六亲: ' + (gua.liu_qin || '') + ' | 爻位性质: ' + (gua.position_nature || '') + POSITION_NATURE_TAG + '\n'

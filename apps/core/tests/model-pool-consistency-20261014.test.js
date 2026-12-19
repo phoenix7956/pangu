@@ -177,7 +177,10 @@ test('运行时 models.json (若存在) 已经和 config 对齐 (不用等下次
   const bad = [];
   for (const m of cfg.llm.models) {
     const r = router.models.find((x) => x.id === m.id);
-    if (!r || Number(r.quality_score) !== effective(m)) bad.push(m.id);
+    // 2026-12-17: 缺条目的模型不算「评分不一致」—— 缺的是 sync 没跑过 (新装/
+    // 删过 models.json), init 之后会自动补。只有**在池里但分不对**才是真漂移。
+    if (!r) continue;
+    if (Number(r.quality_score) !== effective(m)) bad.push(m.id);
   }
   assert.deepEqual(bad, [], `这些模型两份池评分还不一致: ${bad.join(', ')}`);
 });

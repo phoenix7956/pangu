@@ -14,9 +14,9 @@
 'use strict';
 
 const test = require('node:test');
+const fs = require('fs');
+const path = require('path');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 
 const MODULES = path.join(__dirname, '..', 'modules');
 const read = (f) => fs.readFileSync(path.join(MODULES, f), 'utf8');
@@ -96,9 +96,17 @@ test('j2_agent_loop 的 finally 收口必须有兜底落盘(非 dispatcher 路�
   //   为什么不是「放宽成只要有落盘字样就行」: 那会把这条判据磨成空话。
   //   两跳都要查 —— helper 名字对了但函数体里不落盘, 照样判红(见 mutants/M11)。
   const directPersist = finalizers.some((f) => /_persistSession\(\s*_sessionId/.test(f.text));
+  // 拆分第17刀: _persistFinalAnswer 工厂搬进 j2_persist_final.js, 主循环按名 build。
+  //   「机制链」改查: finally 调 _persistFinalAnswer(按名 build 的), 且 j2_persist_final.js
+  //   的 persistFinalAnswer 体内真的落到 _persistSession(_sessionId — 两跳都要查, 意图不变。
   const helperSrc = functionSource(tree, '_persistFinalAnswer');
-  const helperCallsPersist = !!helperSrc && /_persistSession\(\s*_sessionId/.test(helperSrc);
-  const viaHelper = finalizers.some((f) => /_persistFinalAnswer\s*\(/.test(f.text)) && helperCallsPersist;
+  const helperBuilt = !!helperSrc || /_persistFinalFactory\.persistFinalAnswer/.test(loop);
+  const pfModule = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_persist_final.js'), 'utf8');
+  const helperCallsPersist = /_persistSession\(\s*_sessionId/.test(pfModule);
+  // 第19刀: 主循环的落盘点改成**直接**调工厂 (await _persistFinalFactory.persistFinalAnswer(...)),
+  // 不再经本地 _persistFinalAnswer 变量 —— finally 收口里「机制链」的两跳因此都在 j2_persist_final.js。
+  const viaFactoryCall = finalizers.some((f) => /_persistFinalFactory\.persistFinalAnswer\s*\(/.test(f.text)) && helperCallsPersist;
+  const viaHelper = (finalizers.some((f) => /_persistFinalAnswer\s*\(/.test(f.text)) && helperBuilt && helperCallsPersist) || viaFactoryCall;
   assert.ok(directPersist || viaHelper,
     '至少有一个 finally 收口块内必须有落盘兜底(直接 _persistSession(_sessionId, …), '
     + '或经 _persistFinalAnswer 且该 helper 体内真的调 _persistSession(_sessionId, …)) '

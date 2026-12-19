@@ -44,7 +44,7 @@ fs.mkdirSync(process.env.PANGU_HOME, { recursive: true });
 const CORE = path.join(__dirname, '..');
 const M = (p) => require(path.join(CORE, p));
 
-const loopSrc = fs.readFileSync(path.join(CORE, 'modules', 'j2_agent_loop.js'), 'utf8');
+const loopSrc = require('./helpers/j2_all_src').j2AllSrc();
 const dispSrc = fs.readFileSync(path.join(CORE, 'modules', 'j2_dispatcher.js'), 'utf8');
 
 // 现场原文 (一字不改, 从 alignment-blocked.jsonl 里抄的)
@@ -248,7 +248,7 @@ test('反向护栏: 非拆解轮照审 (别把门放平)', () => {
   const wIdx = code.indexOf('while (!_isPlanOnlyTurn && _alignNudges < 2');
   assert.ok(wIdx > 0, 'ALIGNMENT_RETRY 的 while 还在');
   const w = code.slice(wIdx, wIdx + 400);
-  for (const cond of ['_alignNudges < 2', 'finalAlignmentBlocked', '!finalText',
+  for (const cond of ['_alignNudges < 2', '_finalFlag.blocked', '!finalText',
     '!taskDoneAccepted', '!_partialDeliveryOk', 'realToolsUsed.length > 0']) {
     assert.ok(w.includes(cond), `原有的放行条件 \`${cond}\` 不许被摘掉`);
   }
@@ -259,10 +259,11 @@ test('反向护栏: 非拆解轮照审 (别把门放平)', () => {
 
 test('审计账一次执行只记一笔 (原来记两笔 ⇒ 按 reason 统计会翻倍)', () => {
   const code = stripComments(loopSrc);
-  // _noSummaryFallback 收 reason 参数
-  assert.match(code, /const _noSummaryFallback = \(reason\)/,
-    '_noSummaryFallback 必须收 reason 参数');
-  assert.match(code, /_auditBlocked\(reason \|\| 'no_summary_fallback'\)/,
+  // 拆分第12刀后: _noSummaryFallback = deliveryFallback.noSummaryFallbackFactory(...)
+  //   → 返回 (reason) => {...} (j2_delivery_fallback.js); 记账走 auditFn 参数。
+  assert.match(code, /noSummaryFallbackFactory\s*\(/,
+    '_noSummaryFallback 必须由 noSummaryFallbackFactory 建 (收 reason 参数)');
+  assert.match(code, /return \(reason\)\s*=>\s*\{[\s\S]{0,200}?auditFn\(reason \|\| 'no_summary_fallback'\)/,
     '记账走参数, 不在函数里硬写死 reason');
   // best_spoken 分支: 只能有一处记账, 不许先 audit 再调 fallback (那是两笔)
   const bsIdx = code.indexOf('no_summary_fallback_best_spoken_also_blocked');

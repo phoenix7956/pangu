@@ -579,6 +579,11 @@ const TOOLS = {
     liu_qin: gua.liu_qin, yao_name: gua.yao_name, cast_method: gua.method,
     // 2026-10-22: 京房八宫归属 (宫/宫位/世应) —— 卦层真值, 查表来的。
     jingfang: gua.jingfang,
+    // 2026-12-08 (老板「6位内核怎么用」): 把位运算内核 + 384 爻转移**显式**给到 gua_cast 返回。
+    //   以前这两块只进 gua_block (模型上下文), 工具返回里没有 —— 想「直接报数看推演结果」
+    //   的人拿不到 决策/阳爻数/体用/变卦方向/384转移。现在带出, 显式入口就齐了。
+    infer: gua.infer || null,
+    transition: gua.transition || null,
     // 2026-10-22: 引擎层算出的「爻名/爻五行自相矛盾」判定, **别被白名单吃掉**。
     //   这份数据里 `yao_name` 和 `liu_qin` 都来自那条**曾经会错位**的链 ——
     //   引擎一旦错位, 模型看到的就是「爻名说六四、六亲却是九五的妻财」,

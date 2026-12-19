@@ -96,9 +96,13 @@ test('G10 必须真的接到 trace 上 (导出函数没人调等于没做)', () 
 // 只接一条 = 看着接好了, 实际生产那条根本没接。
 
 test('G11 j2_agent_loop 这条路径也必须接上 (生产实际跑的是它)', () => {
+  // 2026-12-18 拆分第2刀: grounding_check 的调用点搬进 j2_grounding.js (checkGrounding),
+  // 发射器 _emitGrounding 仍在 j2_agent_loop。两个文件合起来看。
   const src = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_agent_loop.js'), 'utf8');
-  assert.ok(src.includes('grounding_check'), 'j2_agent_loop 必须 require grounding_check');
-  assert.ok(src.includes('_emitGrounding'), '必须有 _emitGrounding 发射器');
+  const tail = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_grounding.js'), 'utf8');
+  assert.ok(src.includes('grounding_check') || tail.includes('grounding_check'),
+    '接地核查必须接上 (主循环或 j2_grounding 收集器)');
+  assert.ok(src.includes('_emitGrounding'), '必须有 _emitGrounding 发射器 (留在主循环)');
   assert.ok(src.includes('const _emitGrounding'), '必须真的定义发射器');
   // 两条结算路径都要发 (roleTrace + mainTrace)。定义处是 `const _emitGrounding =`,
   // 不带左括号, 所以这里数到的应该正好是 2 个调用点。
@@ -109,14 +113,19 @@ test('G11 j2_agent_loop 这条路径也必须接上 (生产实际跑的是它)',
 });
 
 test('G12 两条路径的证据形状不同, 收集器必须都认 (否则永远零证据)', () => {
+  // 2026-12-18 拆分第2刀: 收集器逻辑搬进 j2_grounding.js (createGroundingCollector),
+  // 主循环经 _collectEvidence 代理调用。两个文件合起来看。
   const src = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_agent_loop.js'), 'utf8');
-  assert.ok(src.includes('tr.tc ? (tr.execResult || {}) : tr'),
-    'native 路径是 {tc, execResult}, legacy 是 {ok, result} —— 收集器必须同时认两种');
+  const tail = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_grounding.js'), 'utf8');
+  assert.ok(tail.includes('tr.tc ? (tr.execResult || {}) : tr'),
+    '收集器 (j2_grounding) 必须同时认 {tc,execResult} 和 {ok,result} 两种形状');
+  assert.ok(src.includes('_collectEvidence'), '主循环必须经 _collectEvidence 调收集器');
   // native 的两个塞入点都要收
   const pushes = src.match(/_collectEvidence\(\[\{/g) || [];
   assert.ok(pushes.length >= 2, 'native 两个 toolResults.push 点都要收, 实测 ' + pushes.length);
   assert.ok(src.includes('_collectEvidence(toolResults)'), 'legacy 路径也要收');
-  assert.ok(src.includes('_GROUNDING_MAX_CHARS'), '证据必须有上限, 不然长任务把内存吃光');
+  assert.ok(tail.includes('_GROUNDING_MAX_CHARS') || src.includes('_GROUNDING_MAX_CHARS'),
+    '证据必须有上限 (j2_grounding 或主循环), 不然长任务把内存吃光');
 });
 
 test('G13 盘古工具的载荷在 data 字段, 不是 result (只认 result = 整套空转)', () => {

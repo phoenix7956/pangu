@@ -4,6 +4,7 @@
 // _config 是 pangu-single.js 的模块级变量，通过 init() 传入引用，保持单一真源
 
 let _config = null;
+let _profileLogRotated = false;
 let fs = null;
 let path = null;
 let os = null;
@@ -2504,6 +2505,34 @@ async function* _callLLMForAgentStreamImpl(messages, modelConfig, toolsSchema, o
         messages: _streamMessages,
         tools: toolsSchema
       });
+      // 2026-12-13 诊断: 每 轮 prompt 的 构成 (哪 一 坨 最 大) —— 只 记 尺寸, 不 记 内容
+      try {
+        // 2026-12-17: 热路径上 appendFileSync 阻塞事件循环 + 日志无上限增长, 高调用量拖慢服务。
+        // 改成 fire-and-forget: 用 fs.promises.appendFile 不 await, 事件循环不被阻塞;
+        // 加 5000 行轮转, 防止 /tmp 盘被耗尽。
+        const _pm = _streamMessages.map(m => ({ r: m.role, c: (m.content || '').length }));
+        const _schemaLen = toolsSchema ? JSON.stringify(toolsSchema).length : 0;
+        const _line = JSON.stringify({ ts: Date.now(), model: modelTransport.canonicalModelName(useModel),
+          tools: (toolsSchema || []).length, schemaLen: _schemaLen, msgs: _pm,
+          total: _pm.reduce((a, b) => a + b.c, 0) }) + '\n';
+        // 5000 行 ≈ 5000 × ~200B ≈ 1MB, 轮转一次; 超限才截断, 平时零成本。
+        if (!_profileLogRotated) {
+          _profileLogRotated = true;
+          setImmediate(async () => {
+            try {
+              const _fs = require('fs');
+              const _stats = await _fs.promises.stat('/tmp/pangu-prompt-profile.log').catch(() => null);
+              if (_stats && _stats.size > 512 * 1024) {
+                await _fs.promises.rename('/tmp/pangu-prompt-profile.log',
+                  '/tmp/pangu-prompt-profile.log.1').catch(() => {});
+              }
+              await _fs.promises.appendFile('/tmp/pangu-prompt-profile.log', _line);
+            } catch (_) {}
+          });
+        } else {
+          require('fs').promises.appendFile('/tmp/pangu-prompt-profile.log', _line).catch(() => {});
+        }
+      } catch (_) {}
       const wireEffort = _wireReasoningEffort(useModel);
       if (wireEffort && (wireEffort !== 'off' || _shouldSendReasoningEffort(useModel))) {
         try { const _b = JSON.parse(body); _b.reasoning_effort = wireEffort; body = JSON.stringify(_b); } catch (_) {}

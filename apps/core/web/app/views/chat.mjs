@@ -460,6 +460,27 @@ export async function render(root) {
       const bar = renderProgressBar(state.activeProgress);
       if (bar) statusArea.appendChild(bar);
     }
+    // 2026-12-12 老板「没办法强停」: 主聊天区也加「停」按钮 — 状态灯亮着就跟着亮, 不用滚到状态栏找。
+    if (state.busy) {
+      const stopRow = el('div', { class: 'pg-chat-stop' });
+      const stopBtn2 = el('button', { class: 'pg-status-stop', type: 'button', title: '强停本轮推演' }, '■ 停');
+      stopBtn2.addEventListener('click', async () => {
+        stopBtn2.disabled = true;
+        stopBtn2.textContent = '…';
+        try {
+          await api.stopChat({ session_id: state.sessionId });
+          state.busy = false;
+          paintStatusbar();
+          paintStatusArea();
+          paintOpenLive();
+        } catch (e) {
+          stopBtn2.disabled = false;
+          stopBtn2.textContent = '■ 停';
+        }
+      });
+      stopRow.appendChild(stopBtn2);
+      statusArea.appendChild(stopRow);
+    }
   }
 
   const mdCache = new Map();
@@ -896,7 +917,13 @@ export async function render(root) {
     composer.appendChild(ta);
     const bar = el('div', { class: 'composer-bar' });
     const pill = el('button', { class: 'model-pill', 'aria-label': '选择模型', type: 'button' });
-    pill.appendChild(document.createTextNode('自动 · 单机优先 ▾'));
+    // 2026-12-12 老板: 首页这个位置应该显示**模型**, 不是写死的「自动 · 单机优先」。
+    //   跟底部状态栏的模型 chip 同一个读数 (currentModel + pickedModelId), 模型池
+    //   异步到、换模型都要跟着变 — 靠 paintHeroModel 每轮重画时回填, 这里不写死。
+    pill.appendChild(el('span', { class: 'model-pill-name' }, '未选择模型 ▾'));
+    pill.addEventListener('click', () => {
+      try { openModelPicker(); } catch (_) { /* 首屏 picker 还没建好时忽略 */ }
+    });
     bar.appendChild(pill);
     bar.appendChild(el('span', { class: 'meta' }, 'Enter 发送 · Shift+Enter 换行'));
     const sp = el('span', {}); sp.style.flex = '1'; bar.appendChild(sp);
@@ -959,6 +986,10 @@ export async function render(root) {
     // 首屏模型读数只在一个地方: 「这台机器」读数条里的模型格。
     const slot = root.querySelector('.pg-open-readout b');
     if (slot) slot.textContent = name;
+    // 首页 composer 里的模型 pill 跟状态栏是**同一个**读数: 模型池异步到 / 用户换模型,
+    //   pill 上的名字也要跟着变 (老板: 首页这个位置应该显示模型)。
+    const pillName = root.querySelector('.model-pill-name');
+    if (pillName) pillName.textContent = name + ' ▾';
   }
 
   /** 第 155 批: 首屏活爻柱的呼吸状态, 跟 state.busy 同步。 */
@@ -1068,6 +1099,26 @@ export async function render(root) {
     statusbar.appendChild(gear);
     if (state.busy) {
       statusbar.appendChild(el('span', { class: 'pg-status-busy' }, '● 推演中'));
+      // 2026-12-12 老板「没办法强停」: 推演中加一个「停」按钮 — 直接掐 loop, 不用等用户重新发一条消息。
+      const stopBtn = el('button', {
+        class: 'pg-status-stop', type: 'button', title: '强停本轮推演',
+      }, '■ 停');
+      stopBtn.addEventListener('click', async () => {
+        stopBtn.disabled = true;
+        stopBtn.textContent = '…';
+        try {
+          await api.stopChat({ session_id: state.sessionId });
+          // 前端也标记结束 (后端 abort 后 SSE 会断开, 但 state.busy 得手动清, 不然 UI 一直卡「推演中」)
+          state.busy = false;
+          paintStatusbar();
+          paintOpenLive();
+        } catch (e) {
+          stopBtn.disabled = false;
+          stopBtn.textContent = '■ 停';
+          console.warn('[stop] failed:', e.message);
+        }
+      });
+      statusbar.appendChild(stopBtn);
     }
     // 焦点面板眉标上的模型名跟状态栏是**同一个**读数 —— 状态栏重画时
     // 顺手把面板也回填 (模型池异步到、用户换模型都要跟着变)。

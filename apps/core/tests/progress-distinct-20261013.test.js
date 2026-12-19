@@ -98,17 +98,17 @@ test('接线: budget 的进展判据必须走「不同文件数」', () => {
 });
 
 test('接线: j2 的 auto_resume 判据 + checkpoint 投影都必须用不同文件数', () => {
-  const src = stripComments(fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_agent_loop.js'), 'utf8'));
-  // 语义链必须闭合: 续命读数 ← checkpoint 同一个字段 ← 账本去重投影。
-  // 中间任何一环换成「事件数」, 灌水就回来了。
-  assert.match(src, /const _filesNow = \(typeof _prev\.files_touched_count === 'number'\)/,
+  // 拆分第22刀: auto_resume 判据 (const _filesNow = ... / files_at_last_resume) 在 j2_auto_resume.js;
+  // 写盘端 (files_touched_count: _files) 真身在主循环轮末 block (j2_agent_loop.js L1673)。
+  // 两处都要在, 判据链才闭合。
+  const ar = stripComments(fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_auto_resume.js'), 'utf8'));
+  assert.match(ar, /const _filesNow = \(typeof _prev\.files_touched_count === 'number'\)/,
     'auto_resume 的读数必须来自 checkpoint 里 j2 自己写的那个字段');
-  // 接线形态刻意一个字没动 (读数/基线/写入都用 files_touched_count 这个同一个字段),
-  // 变的只是这个字段装的数不再是「动作次数」—— 灌水的源头在写入端, 那里改就够了。
-  assert.match(src, /files_touched_count: _files/,
-    'checkpoint 存的必须就是续命判据读的那个字段');
-  assert.match(src, /files_at_last_resume: \(typeof _prev\.files_touched_count === 'number'\)/,
+  assert.match(ar, /files_at_last_resume: \(typeof _prev\.files_touched_count === 'number'\)/,
     '续跑基线必须与读数同源, 否则差值恒无意义');
+  const loop = stripComments(fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_agent_loop.js'), 'utf8'));
+  assert.match(loop, /files_touched_count: _files/,
+    'checkpoint 存的必须就是续命判据读的那个字段 (写盘端在主循环)');
 });
 
 test('语义: checkpoint 的 files_touched_count 必须写「不同文件数」而不是事件数', () => {

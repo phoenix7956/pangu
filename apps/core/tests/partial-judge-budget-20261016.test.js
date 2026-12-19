@@ -16,8 +16,10 @@ const assert = require('node:assert');
 const path = require('node:path');
 
 const M = (p) => require(path.join(__dirname, '..', p));
+// 2026-12-18 拆分第5刀: _judgeSummaryCompletion 搬进 j2_summary_judge.js,
+// 这些预算守卫的判据跟着搬到那里 (锁的是函数体形状, 跟它住哪无关)。
 const SRC = () => require('fs').readFileSync(
-  path.join(__dirname, '..', 'modules', 'j2_agent_loop.js'), 'utf8');
+  path.join(__dirname, '..', 'modules', 'j2_summary_judge.js'), 'utf8');
 
 test('E1 这个旁枝分类有自己的小预算, 不再共用 300s 的墙', () => {
   const src = SRC();

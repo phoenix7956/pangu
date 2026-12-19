@@ -75,6 +75,38 @@ function _knifeNeedsToolMainLacks(taskText) {
   return false;
 }
 
+// 2026-12-13: 模型的 JSON **后面常跟别的字** (本地 模型 尤其 爱 自言自语):
+//   "Unexpected non-whitespace character after JSON at position 282" ⇒ 整轮 拆解 直接 废掉,
+//   盘古 只好 走 确定性 兜底 拆分 (5 刀), 又多 几轮 又 多 几 分钟.
+// 现在 改成 **取 第一个 配平 的 JSON 对象**, 尾巴 忽略 掉 —— 内容 一个字 不丢.
+function _parseLooseJson(raw) {
+  const t = String(raw == null ? '' : raw).trim();
+  if (!t) return null;
+  try { return JSON.parse(t); } catch (_) {}
+  const start = t.indexOf('{');
+  if (start < 0) return null;
+  let depth = 0, inStr = false, esc = false;
+  for (let i = start; i < t.length; i++) {
+    const c = t[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+    } else {
+      if (c === '"') inStr = true;
+      else if (c === '{') depth++;
+      else if (c === '}') {
+        depth--;
+        if (depth === 0) {
+          try { return JSON.parse(t.slice(start, i + 1)); } catch (_) { return null; }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+
 function normalizeTasks(params) {
   // 模型的 JSON 常有三种歪法: 包在 raw 字符串里 / 直接给对象 / 给 {tasks:[...]} 外壳。
   // 这里全接住 —— 接不住的表现是"主 agent 调了工具但一把都没派出去", 而那正是
@@ -82,7 +114,7 @@ function normalizeTasks(params) {
   let p = params;
   for (let i = 0; i < 2 && p && typeof p.raw === 'string'; i++) {
     try {
-      const parsed = JSON.parse(p.raw.trim());
+      const parsed = _parseLooseJson(p.raw);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) break;
       p = { ...parsed, ...Object.fromEntries(Object.entries(p).filter(([k]) => k !== 'raw')) };
     } catch (_) { break; }
@@ -92,34 +124,63 @@ function normalizeTasks(params) {
     : (Array.isArray(p.subtasks) ? p.subtasks
       : (Array.isArray(p.sub_tasks) ? p.sub_tasks : null)));
   if (!list) return [];
-  return list
-    .map((t) => ({
-      // agent 在**这里**归一成规范名 (拼音), 下游整条链路拿到的都是它。
-      //
-      // 2026-10-18 (拼音迁移) 实测: 不归一时, 模型吐 `{"agent":"离"}` 或 `Analyzer`
-      // 这类写法, 下游 subagent_runner.js:537 的 `ROLES[subTask.agent]` 查不到 →
-      // 走"未知角色"分支 → **降级成无白名单全量工具**。只读角色就此拿到写盘权,
-      // 边界静默失效且日志只有一行 warn。归一放在这里 = 一次修好所有下游。
-      //
-      // 认不出来的名字原样留着: 交给 validateTasks 报错, 不在这里猜成 executor ——
-      // 猜错的话一把错刀会以合法身份真跑起来, 比报错糟得多。
-      agent: (() => {
-        const rawName = String((t && (t.agent || t.role)) || 'kun').trim().toLowerCase();
-        return require('../agents/gua-identity').resolveRole(rawName) || rawName;
-      })(),
-      task: String((t && (t.task || t.prompt || t.description)) || '').trim(),
-      depends_on: Array.isArray(t && t.depends_on)
-        // 2026-10-17: 不能写 `Number(n)` —— Number(null) 和 Number('') 都等于 **0**,
-        // 于是模型给一个 depends_on: [null] 会被悄悄接成"依赖第 0 刀",
-        // DAG 等一个它根本没提过的上游。空值必须直接丢掉, 一个字面 0 才是下标 0。
-        ? t.depends_on
-          .filter((n) => typeof n === 'number' || (typeof n === 'string' && /^\d+$/.test(n.trim())))
-          .map((n) => Number(n))
-          .filter((n) => Number.isInteger(n) && n >= 0)
-        : [],
-    }))
-    // 空 task 的刀派下去就是白烧一轮 —— 丢掉, 并在结果里告诉主 agent 少了哪几刀
-    .filter((t) => t.task.length > 0);
+    // 空 task 的刀派下去就是白烧一轮 —— 丢掉, 并在结果里告诉主 agent 少了哪几刀。
+    //
+    // 2026-12-17: 丢掉之前必须**按原下标重排 depends_on** —— 依赖是"第几刀"的语义,
+    // 不是"原数组里的位置"。不重排的后果: 空刀被滤掉后, 下游刀的 depends_on 指向
+    // 错位的刀 (空刀在首项时, 原 index 1 的依赖会落到新 index 0 上, 那可能是它自己,
+    // 也可能是完全不相干的一刀), 调度在错的前置上硬跑, 比"没依赖"更隐蔽。
+    // 指向被丢掉刀的下标直接删 —— 那个刀本来就不会跑, 等它等于白等。
+    const keptIdx = [];
+    const kept = [];
+    list.forEach((t, origIdx) => {
+      const norm = {
+        agent: (() => {
+          const rawName = String((t && (t.agent || t.role)) || 'kun').trim().toLowerCase();
+          return require('../agents/gua-identity').resolveRole(rawName) || rawName;
+        })(),
+        task: String((t && (t.task || t.prompt || t.description)) || '').trim(),
+        depends_on: Array.isArray(t && t.depends_on)
+          ? t.depends_on
+            .filter((n) => typeof n === 'number' || (typeof n === 'string' && /^\d+$/.test(n.trim())))
+            .map((n) => Number(n))
+            .filter((n) => Number.isInteger(n) && n >= 0)
+          : [],
+      };
+      if (norm.task.length === 0) return; // 空刀丢掉, 下标不进 keptIdx
+      keptIdx.push(origIdx);
+      kept.push(norm);
+    });
+    const keptSet = new Set(keptIdx);
+    // 原下标 → 新下标 映射 (keptIdx[k] = 原下标, 所以 orig → keptIdx.indexOf(orig))
+    const origToNew = new Map();
+    keptIdx.forEach((orig, newIdx) => origToNew.set(orig, newIdx));
+    // 重排 depends_on, 三种情况分开:
+    // ① keptSet.has(d): 上游保留 → 原下标映射到新下标
+    // ② !keptSet.has(d) && d < list.length: 指向被滤掉的空刀 → 删掉, **但记下来**
+    // ③ d >= list.length: 真越界 → 保留交给 validateTasks 报「越界」
+    //
+    // 2026-12-17 (Copilot 指出): ② 不再静默 —— 有效刀依赖被滤掉的空刀, 说明拆解本身有缺陷
+    // (那把空刀本该有任务内容), 删掉依赖边 = 下游任务失去前置, 比「整份计划拒掉」隐蔽。
+    // 改成: 把 ② 记进 _droppedDeps, 调用方据此拒整份计划。
+    const listLen = list.length;
+    const _droppedDeps = [];
+    for (const t of kept) {
+      for (const d of t.depends_on) {
+        if (!keptSet.has(d) && d < listLen) {
+          _droppedDeps.push({ task: t, origDep: d });
+        }
+      }
+    }
+    const out = kept.map((t) => ({
+      ...t,
+      depends_on: t.depends_on
+        .filter((d) => keptSet.has(d) || d >= listLen)
+        .map((d) => keptSet.has(d) ? origToNew.get(d) : d)
+        .filter((d) => Number.isInteger(d)),
+    }));
+    if (_droppedDeps.length) out._droppedDeps = _droppedDeps;
+    return out;
 }
 
 // 角色名校验。**拼音和英文都认** (2026-10-18 迁移)。
@@ -147,12 +208,50 @@ function validateTasks(tasks) {
       errors.push('未知角色 "' + t.agent + '" (可用: ' + KNOWN.join('/') + ')');
     }
   }
-  // depends_on 越界 = DAG 永远等不到上游, 会在 dagGuard 里被降级全放出, 白等一圈
+  // depends_on 越界/自依赖/环 = DAG 永远等不到上游, 会在 dagGuard 里被降级全放出, 白等一圈。
+  // 三样必须都在**派发前**拒掉: 降级并行的表现是「任务照跑、结果照收」, 但下游
+  // 简报里的上游引用全空 —— 模型拿不到上游产出还硬写结论, 比直接报错隐蔽得多。
   // (depends_on 可能压根不是数组 —— 模型给成字符串/数字是常事, 所以这里不假设形状)
   for (const t of list) {
     for (const d of (Array.isArray(t.depends_on) ? t.depends_on : [])) {
-      if (d >= list.length) errors.push('depends_on 下标 ' + d + ' 越界 (只有 ' + list.length + ' 刀)');
+      if (d >= list.length) {
+        errors.push('depends_on 下标 ' + d + ' 越界 (只有 ' + list.length + ' 刀)');
+      }
     }
+  }
+  // 自依赖: d === i, 自己永远等不到自己。normalizeTasks 只滤数值形状, 不滤语义。
+  for (let i = 0; i < list.length; i++) {
+    const deps = Array.isArray(list[i].depends_on) ? list[i].depends_on : [];
+    if (deps.includes(i)) {
+      errors.push('第 ' + (i + 1) + ' 刀 depends_on 指向自己 (下标 ' + i + '), 自依赖不合法, 请去掉');
+    }
+  }
+  // 环: 拓扑染色 (白=未访问 灰=在栈 黑=已完)。有环就点名整条环上的刀,
+  // 让模型知道该断哪一刀, 而不是一句「有环请修改」。
+  // 依赖只指向前面的合法下标且无自依赖时本检查也天然通过, 开销 O(n^2) 级、n 很小。
+  const color = new Array(list.length).fill(0);
+  const depOf = list.map((t) => (Array.isArray(t.depends_on) ? t.depends_on : []));
+  for (let i = 0; i < list.length; i++) {
+    if (color[i] !== 0) continue;
+    const stack = [];
+    const walk = (v) => {
+      if (color[v] === 1) {
+        const cycle = stack.slice(stack.indexOf(v)).concat(v);
+        errors.push('depends_on 存在循环依赖 (第 '
+          + cycle.map((x) => x + 1).join(' → ')
+          + ' 刀互为上下游), 请断掉其中任意一刀的依赖');
+        return;
+      }
+      if (color[v] === 2) return;
+      color[v] = 1;
+      stack.push(v);
+      for (const d of depOf[v]) {
+        if (d < list.length && d !== v) walk(d);
+      }
+      stack.pop();
+      color[v] = 2;
+    };
+    walk(i);
   }
   return errors;
 }
@@ -173,6 +272,17 @@ async function runDispatchSubagents({
 }) {
   const name = 'dispatch_subagents';
   const tasks = normalizeTasks(params);
+  // 2026-12-17: 空刀被滤掉但下游刀依赖它 — 拆解本身有缺陷, 拒整份计划, 不让下游失去前置。
+  if (Array.isArray(tasks._droppedDeps) && tasks._droppedDeps.length) {
+    const lines = tasks._droppedDeps.map((dd) =>
+      '刀「' + String(dd.task.task).slice(0, 60) + '」依赖第 ' + (dd.origDep + 1) + ' 刀, 但那把刀是空 task 被滤掉了');
+    return {
+      name, ok: false,
+      content: 'DISPATCH_EMPTY_DEP: 有刀依赖了空任务 (被滤掉的刀), 前置工作未完成, 整份计划被拒:\n- '
+        + lines.join('\n- ')
+        + '\n该怎么办: 把那把空 task 的刀补上内容再派; 或者删掉对它的 depends_on 让下游独立。',
+    };
+  }
   if (!tasks.length) {
     return {
       name, ok: false,

@@ -219,3 +219,25 @@ function createPlanGate(opts = {}) {
 }
 
 module.exports = { createPlanGate, RULE_KIND, _isEmptyPlan, _isThinkOnly, _isPromise, _isUnverified, _isToolLockClaim, _isReasoningOnly };
+
+
+// 拆分第4刀: _shouldGeneratePlan — 纯函数, 判「这批 toolCalls 要不要先出 plan」。
+// 不碰 res/messages/循环局部 — 只读 toolCalls 形状, 逐字搬 (与上面的状态机并存, 职责不同:
+//   createPlanGate = 文本侧 inline guard; _shouldGeneratePlan = 工具批侧要不要出 plan)。
+function _shouldGeneratePlan(toolCalls) {
+  if (!Array.isArray(toolCalls) || toolCalls.length === 0) return false;
+  const triggers = ['git_commit', 'file_edit_batch', 'exec_command', 'bash'];
+  if (toolCalls.some(tc => triggers.includes(tc.name))) return true;
+  if (toolCalls.length >= 2) return true;
+  const analyzerTools = ['risk_assessment', 'critical_point_analysis', 'situation_check', 'momentum_assessment', 'trend_judgment'];
+  if (toolCalls.some(tc => analyzerTools.includes(tc.name))) return true;
+  const paths = new Set();
+  for (const tc of toolCalls) {
+    const p = (tc.params && (tc.params.path || tc.params.file)) || null;
+    if (p) paths.add(p);
+  }
+  if (paths.size >= 2) return true;
+  return false;
+}
+
+module.exports = { createPlanGate, RULE_KIND, _isEmptyPlan, _isThinkOnly, _isPromise, _isUnverified, _isToolLockClaim, _isReasoningOnly, _shouldGeneratePlan };

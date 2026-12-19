@@ -169,6 +169,12 @@ function _fullName(upperNum, lowerNum, shortName) {
  *   (2026-08-03 老板拍: 数字卦是三个数 — [n1,n2,n3], 上=n1%8 下=n2%8 动=n3%6;
  *    只报两个数时兜底旧法 动=(n1+n2+时支)%6)
  *   opts.now: Date|number 注入时间 (测试用)
+ *   opts.trigrams: { upper: '3位二进制', lower: '3位二进制', moving?: 1-6 }
+ *     (2026-12-08 老板「3个二进制能否被64i转化」第二层): 模型/数据直接出两组 3 位串,
+ *      64i fromTrigramBits 确定性转成 64 卦。优先级最高 — 显式给了位串就不走报数/时间法。
+ *   opts.bits: '0/1位串' (长度 1-6, 不足前补 0, 超 6 取后 6 位)
+ *     (2026-12-08 老板: 模型吐的位串不一定满 6 位 — 剩1位补00000 / 剩2位补0000, 再查卦)。
+ *     比 trigrams 更宽松: 一条位串就够, 64i hexagramFromBits 负责前补 0 对齐。
  * @returns {object} 完整卦象: 本卦/动爻/互卦/变卦/体用吉凶/卦辞爻辞/五行六亲
  */
 function castGua(question, opts = {}) {
@@ -178,7 +184,26 @@ function castGua(question, opts = {}) {
 
   let upperNum, lowerNum, movingYao, method;
   const nums = Array.isArray(opts.numbers) ? opts.numbers.map(Number).filter(n => Number.isFinite(n) && n > 0) : [];
-  if (nums.length >= 2) {
+  // 位串起卦 (最宽松): opts.bits 一条 0/1 串, 64i 前补 0 到 6 位再查卦。
+  // 命中后直接定 binary, 走位串分支, 不走报数/时间。
+  let _bitsCast = null;
+  if (typeof opts.bits === 'string' && opts.bits.replace(/[^01]/g, '').length) {
+    const enc = require('../64i/gua_encoding');
+    const hb = enc.hexagramFromBits(opts.bits);
+    if (hb.ok) _bitsCast = hb;
+  }
+  if (opts.trigrams && opts.trigrams.upper && opts.trigrams.lower) {
+    // 2026-12-08: 模型/数据直接出 3 位串 → 64i 确定性转化 (优先级最高, 不走报数/时间)
+    method = '梅花易数·位串起卦 (模型 3 位 × 2)';
+    const enc = require('../64i/gua_encoding');
+    const t = enc.fromTrigramBits(String(opts.trigrams.upper), String(opts.trigrams.lower));
+    if (!t.ok) throw new Error('位串起卦失败: ' + t.error);
+    upperNum = t.upper;
+    lowerNum = t.lower;
+    movingYao = Number.isFinite(opts.trigrams.moving) && opts.trigrams.moving >= 1 && opts.trigrams.moving <= 6
+      ? Number(opts.trigrams.moving)
+      : ((Number(opts.trigrams.moving) || 0) % 6) || 6;   // 没给动爻 → 兜底 (上+下+时支)%6
+  } else if (nums.length >= 2) {
     // 数字起卦法 (课件: "9 去掉 8 得 1")
     method = '梅花易数·数字起卦';
     upperNum = (nums[0] % 8) || 8;
@@ -196,7 +221,19 @@ function castGua(question, opts = {}) {
   }
 
   // 二进制自下而上: 前 3 位下卦, 后 3 位上卦
-  const binary = TRIGRAM_BITS[lowerNum] + TRIGRAM_BITS[upperNum];
+  let binary;
+  if (_bitsCast) {
+    // 位串起卦 (最宽松): 直接用 64i 前补 0 对齐后的 6 位
+    binary = _bitsCast.binary;
+    method = '梅花易数·位串起卦 (前补0)';
+    // 下游 _tiYong(upperNum, lowerNum) 还要用卦号 — 从 6 位拆回上/下 3 位查卦号
+    upperNum = BITS_TO_NUM[binary.slice(3, 6)];
+    lowerNum = BITS_TO_NUM[binary.slice(0, 3)];
+    // opts.bits 是字符串, 动爻单独走 opts.moving (没给就兜底 6)
+    movingYao = Number.isFinite(opts.moving) && opts.moving >= 1 && opts.moving <= 6 ? Number(opts.moving) : 6;
+  } else {
+    binary = TRIGRAM_BITS[lowerNum] + TRIGRAM_BITS[upperNum];
+  }
   const guaId = yaoModels.getGuaIdByBinary(binary);
   const gua = hexagrams.getHexagram(guaId);
 

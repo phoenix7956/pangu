@@ -103,7 +103,7 @@ test('T8 词法这条路是热路径 —— 只改判官提示词等于没改', 
   // 报出一个代码明明没有的"又回来了"。
   const _codeOnly = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').split('\n')
     .filter(l => !/^\s*\/\//.test(l)).join('\n');
-  const src = SRC('modules/j2_agent_loop.js');
+  const src = require('./helpers/j2_all_src').j2AllSrc();
   // 2026-10-23 (第 59 批): 兜底值从裸布尔 `_lex` 换成结构化的进度判局
   //   (summary_completion.lexicalProgressShape)。兜底**行为没变**,
   //   变的只是兜底值长什么样 —— 所以这条断言跟着改字面量。

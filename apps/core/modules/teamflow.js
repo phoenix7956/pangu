@@ -20,6 +20,9 @@ const os = require('os');
 const { execFileSync } = require('child_process');
 const { safeStatus } = require('./http_status');
 const { castGua } = require('./gua_engine');
+// 2026-12-08 老板「用盘古最天然的二进制属性做项目」: 位串状态机驱动做项目节奏。
+//   子卦 binary → directBits 决策 (进/缓进/守) → 决定派谁 (进/争→坤执行, 缓进→坎规划, 守→不派只汇报)。
+const guaInference = require('../64i/gua_inference');
 // 爻位性质的身份标签跟 gua_block 共用同一份 —— 两处渲染不许各写各的,
 // 否则模型会从 teamflow 那条路拿到没标签的版本, 白标。
 const { POSITION_NATURE_TAG } = require('./gua_block');
@@ -85,6 +88,34 @@ function persistYan(record) {
   } catch (e) { console.warn('[teamflow] yan persist failed:', e.message); }
 }
 
+// 先验-后验校准账 → L3 (后验校准先验)。2026-12-08 老板「内核怎么跟内部概率学配合」。
+// 复用 L3 的 taskToAgents 路径 (l3_dispatcher 那套), 校准账挂在同文件 calibrationLog 字段,
+// l3_loop 读得到, 慢慢把「哪类梅花档位实测准」攒出来。
+function _goalPattern(goal) {
+  try {
+    const l3 = require('./l3_dispatcher');
+    const p = l3.inferTaskPattern ? l3.inferTaskPattern(String(goal || '')) : null;
+    return p || 'generic';
+  } catch (_) { return 'generic'; }
+}
+function _appendCalibration(entry) {
+  try {
+    const l3mod = require('./l3_dispatcher');
+    const _statePath = (l3mod._paths && (l3mod._paths.L3_STATE_FILE || l3mod._paths.ALT_L3_STATE)) ||
+      path.join(__dirname, '..', '.learn', 'l3_state.json');
+    let st = {};
+    try { st = JSON.parse(fs.readFileSync(_statePath, 'utf8')); } catch (_) { st = {}; }
+    if (!Array.isArray(st.calibrationLog)) st.calibrationLog = [];
+    st.calibrationLog.push(entry);
+    // 按档位累计: 各档位 命中/偏松/偏紧 计数 (后验校准先验的原料)
+    if (!st.calibrationByLevel) st.calibrationByLevel = {};
+    const lv = entry.level || '未知';
+    st.calibrationByLevel[lv] = st.calibrationByLevel[lv] || { 命中: 0, 先验偏松: 0, 先验偏紧: 0, total: 0 };
+    st.calibrationByLevel[lv][entry.verdict] = (st.calibrationByLevel[lv][entry.verdict] || 0) + 1;
+    st.calibrationByLevel[lv].total += 1;
+    fs.writeFileSync(_statePath, JSON.stringify(st, null, 2));
+  } catch (e) { console.warn('[teamflow] 校准账落 L3 失败:', e.message); }
+}
 // ── HTTP helpers ──────────────────────────────
 function readBody(req) {
   return new Promise((resolve) => {
@@ -162,7 +193,28 @@ async function handleRun(req, res) {
       subGua = castGua(`${goal} || 子任务${i + 1}: ${taskText}`, { numbers: [h % 997 + 1, (h >> 8) % 997 + 1, (h >> 16) % 997 + 1] });
     } catch (e) { subGua = null; }
     const subGate = subGua ? gateOf(subGua) : { action: 'go', note: '(子卦失败, 放行)' };
+    // 2026-12-08 老板「二进制做项目」: 子卦位串 → directBits 决策 → 驱动这一步派谁。
+    //   进/争 → 坤 (执行落地)  缓进 → 坎 (先规划)  守 → 不派, 只汇报/守
+    //   位串没算出来 (subGua 空) 时退回 gate 的 role, 行为不变 (向后兼容)。
+    let bitRole = role;
+    let bitDecision = null;
+    // 2026-12-08 老板「鹈鹕骑车出 SVG」: 主人 goal 含建造意图 (出图/写文件/SVG/做项目/开发/跑通)
+    //   时, 位串判「守」不该拦动手 → 把 buildIntent 传给 directBits, 守 自动升 进。
+    const BUILD_INTENT_RE = /(出图|画一|画个|写文件|写个|做个|做一个|开发|实现|跑通|做项目|svg|写程序|落地|生成|出图落地|写个程序)/i;
+    const buildIntent = BUILD_INTENT_RE.test(goal + ' ' + taskText);
+    if (subGua && subGua.binary) {
+      const db = guaInference.directBits(subGua.binary, subGua.moving_yao || 3, { buildIntent });
+      if (db.ok) {
+        bitDecision = { 决策: db.决策, 动作: db.动作.do, 动在哪: db.动在哪, 方向: db.方向 };
+        bitDecision._bit = subGua.binary;   // 带上位串, 反推时用
+        if (db.verdictOverride) bitDecision.override = db.verdictOverride;   // 建造意图改过决策
+        if (db.决策 === '进' || db.决策 === '争') bitRole = 'kun';
+        else if (db.决策 === '缓进') bitRole = 'kan';
+        else bitRole = 'report';   // 守 → 不派执行/规划, 只出汇报
+      }
+    }
     sseWrite(res, 'subtask_cast', { i, agent: role, gua: subGua, gate: subGate });
+    if (bitDecision) sseWrite(res, 'subtask_bits', { i, bit: subGua.binary, decision: bitDecision, agent: bitRole });
 
     if (subGate.action === 'no_go' && !body.override) {
       sseWrite(res, 'node_skip', { i, agent: role, reason: subGate.note });
@@ -180,9 +232,19 @@ async function handleRun(req, res) {
     }
     const prompt = subGua ? buildSubtaskPrompt(goal, { task: taskText }, subGua, depResults) : (depResults + `\n总目标: ${goal}\n你的子任务: ${taskText}`);
     let result = null;
+    // 2026-12-08 二进制驱动: bitRole 决定派谁。守 (report) 不派活只汇报; 进/缓进 用位串选出的角色。
+    if (bitRole === 'report') {
+      // 决策「守」: 这一步不派坤/坎, 直接落一条汇报 (不执行子任务), 把决策理由带上
+      const reportText = `【二进制守】位串 ${subGua.binary} → 决策「守」(动在${bitDecision.动在哪}, ${bitDecision.动作})。本步不派活, 只汇报: 子任务"${taskText}"暂存, 等下一态再动。`;
+      sseWrite(res, 'node_report', { i, agent: 'report', decision: bitDecision, text: reportText });
+      results[i] = { ok: true, skipped: true, summary: reportText };
+      records.push({ type: 'subtask', i, agent: 'report', task: taskText, gua_id: subGua && subGua.gua_id, gua_name: subGua && subGua.gua_name, gate: subGate.action, ok: true, bits: bitDecision, summary: reportText.slice(0, 300) });
+      continue;
+    }
+    const _dispatchRole = bitRole || role;   // 位串选了就用位串的, 没选退回 planner 的
     try {
       result = await subAgent.run({
-        taskText: prompt, mode: role, configPath: CONFIG_PATH,
+        taskText: prompt, mode: _dispatchRole, configPath: CONFIG_PATH,
         onProgress: (e) => sseWrite(res, 'node_progress', { i, stage: e.stage || '', round: e.round || 0 }),
       });
     } catch (e) { result = { ok: false, error: e.message }; }
@@ -191,8 +253,8 @@ async function handleRun(req, res) {
     if (ok) doneCount++;
     results[i] = { ok, summary };
     const yan = quickYan(subGate, ok);
-    sseWrite(res, ok ? 'node_done' : 'node_failed', { i, agent: role, ok, summary, yan });
-    records.push({ type: 'subtask', i, agent: role, task: taskText, gua_id: subGua && subGua.gua_id, gua_name: subGua && subGua.gua_name, moving_yao: subGua && subGua.moving_yao, ti_yong: subGua && subGua.ti_yong, gate: subGate.action, ok, yan, summary: summary.slice(0, 300) });
+    sseWrite(res, ok ? 'node_done' : 'node_failed', { i, agent: _dispatchRole, ok, summary, yan, bits: bitDecision || undefined });
+    records.push({ type: 'subtask', i, agent: _dispatchRole, task: taskText, gua_id: subGua && subGua.gua_id, gua_name: subGua && subGua.gua_name, moving_yao: subGua && subGua.moving_yao, ti_yong: subGua && subGua.ti_yong, gate: subGate.action, ok, yan, bits: bitDecision || undefined, summary: summary.slice(0, 300) });
   }
 
   // ④ 总体验卦 (reflector 对照总卦)
@@ -209,13 +271,72 @@ async function handleRun(req, res) {
   } catch (e) { yan.note = 'reflector 不可用, 启发式判定'; }
   sseWrite(res, 'yan', yan);
 
+  // ④½ 反推 (2026-12-08 老板「正推位串驱动, 再对应反推」):
+  //   把本次 run 里每个子任务走过的位串 + 决策, 反推成「落在哪一卦 + 说明什么」。
+  //   位串 → 卦名 走 64i 反查 (hexagrams), 决策 → 一句话结论。不靠模型, 确定性。
+  let reverse = null;
+  try {
+    const hex = require('../64i/hexagrams');
+    const byBin = {}; for (const g of hex.HEXAGRAMS) byBin[g.binary] = g;
+    const steps = records
+      .filter((r) => r.bits && r.bits._bit)
+      .map((r) => {
+        const g = byBin[r.bits._bit];
+        return {
+          位串: r.bits._bit,
+          决策: r.bits.决策,
+          动作: r.bits.动作,
+          卦名: g ? g.name : null,
+        };
+      });
+    // 终点态 = 最后一个非 report 子任务走的位串之卦 (项目最终落在哪一卦)
+    const lastExec = records.filter((r) => r.bits && r.agent !== 'report').pop();
+    const endBin = (lastExec && lastExec.bits && lastExec.bits._bit) ? lastExec.bits._bit : null;
+    reverse = {
+      终态位串: endBin,
+      终态卦名: endBin && byBin[endBin] ? byBin[endBin].name : null,
+      说明: endBin && byBin[endBin]
+        ? '项目最终落在「' + byBin[endBin].name + '」(' + endBin + '), 卦辞: ' + (byBin[endBin].gua_ci || '')
+        : '无执行步 (全被拦/全守), 项目未推进到位串终态',
+      轨迹: steps,
+    };
+    sseWrite(res, 'reverse', reverse);
+  } catch (e) { reverse = { error: e.message }; }
+
+  // ④¾ 先验-后验校准 (2026-12-08 老板「内核怎么跟内部概率学配合」):
+  //   爻=收口段触发。梅花先验档位 (总卦体用) vs 实际后验 (done/total), 64i calibrateYongshou 判:
+  //   命中 / 先验偏松 (高估) / 先验偏紧 (低估) —— 三态, 不合成伪精度分 (守 task_judge 铁律)。
+  //   校准账累积进 L3, 慢慢把「哪类梅花档位实测准」攒出来。
+  let calibration = null;
+  try {
+    const level = totalGua.ti_yong && totalGua.ti_yong.level;
+    calibration = guaInference.calibrateYongshou({
+      level, pct: totalGua.ti_yong && totalGua.ti_yong.pct,
+      done: doneCount, total: subTasks.length,
+      stage: '收口',   // 爻触发器: 收口段才校准
+    });
+    if (calibration) {
+      sseWrite(res, 'calibration', calibration);
+      // 累积进 L3 校准账 (后验校准先验)
+      _appendCalibration({
+        ts: new Date().toISOString(),
+        pattern: _goalPattern(goal),
+        level,
+        done: doneCount, total: subTasks.length,
+        verdict: calibration.对照,
+      });
+    }
+  } catch (e) { calibration = { error: e.message }; }
+
   // ⑤ 落盘
   persistYan({
     ts: new Date().toISOString(), type: 'run', goal, duration_ms: Date.now() - t0,
     total_gua: { id: totalGua.gua_id, name: totalGua.gua_name, moving_yao: totalGua.moving_yao, ti_yong: totalGua.ti_yong, gate: totalGate.action },
     subtasks: records, done: doneCount, total: subTasks.length, final_ok: finalOk, yan,
+    reverse,
+    calibration,
   });
-  finish({ ok: finalOk, done: doneCount, total: subTasks.length, yan });
+  finish({ ok: finalOk, done: doneCount, total: subTasks.length, yan, reverse, calibration });
 }
 
 // GET /api/teamflow/yan → 最近验卦记录 (今日+昨日, 最多 50 条)

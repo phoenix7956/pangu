@@ -42,7 +42,7 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 
 const ROOT = path.join(__dirname, '..');
-const LOOP_SRC = fs.readFileSync(path.join(ROOT, 'modules', 'j2_agent_loop.js'), 'utf8');
+const LOOP_SRC = require('./helpers/j2_all_src').j2AllSrc();
 
 test('B1 blocked=true 是盘古自己的守门, 不能进 self_correct', () => {
   const m = LOOP_SRC.match(/const _shouldSelfCheck = [^\n]+/);

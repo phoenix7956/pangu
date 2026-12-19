@@ -194,6 +194,8 @@ export const api = {
   // 非流式: 一次请求一次答复。默认超时给到 150s —— 后端自己也有 timeout_ms,
   // 客户端的 AbortController 比它短的话, 会先被前端掐掉。
   chat: (body, opts) => call('POST', 'api/chat', body, { timeoutMs: 150000, ...(opts || {}) }),
+  // 2026-12-12 老板「没办法强停」: 显式强停 — 直接掐同 session 正在跑的 loop (后端 /api/chat/stop)。
+  stopChat: (body) => call('POST', 'api/chat/stop', body, { timeoutMs: 5000 }),
 
   // ── MCP ───────────────────────────────────────────────────────
   mcpServers: () => call('GET', 'api/mcp/servers'),

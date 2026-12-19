@@ -150,6 +150,10 @@ class L3Loop {
     this._updateTaskMapping(learnerData);
     this._suggestPromptImprovements(learnerData);
     this._optimizeToolSets(learnerData);
+    // 2026-12-08 老板「内核怎么跟内部概率学配合」: 第 5 个组件 — 先验-后验校准。
+    //   读 teamflow 攒的校准账 (calibrationByLevel), 哪类梅花档位实测总偏松/偏紧超阈值,
+    //   提一条「先验档位校准建议」进 prompt_suggestions (不直接改课件档位, 等老板定)。
+    this._calibratePrior();
     
     this.state.lastUpdated = Date.now();
     this._save();
@@ -337,6 +341,57 @@ class L3Loop {
     // 完整版需要 hook agent.execute 收集 tool_calls
     this.state.toolSets = this.state.toolSets || {};
     this.state.toolSets['_last_updated'] = Date.now();
+  }
+  
+  /**
+   * L3.5 先验档位校准建议 (2026-12-08 老板「内核跟内部概率学怎么配合」)
+   * 读 teamflow 收口段攒的 calibrationByLevel (梅花档位先验 × 实际执行后验),
+   *   某档位样本够多且实测总偏松/偏紧 → 提一条「先验档位校准建议」进 prompt_suggestions。
+   * 铁律: 不直接改课件档位 (梅花先验是内核本体), 只提建议, 等老板定。
+   */
+  _calibratePrior() {
+    try {
+      const byLevel = this.state.calibrationByLevel;
+      if (!byLevel || typeof byLevel !== 'object') return;
+      // 阈值: 样本 total ≥ 5, 且 偏松或偏紧 占比 ≥ 60%
+      const MIN_TOTAL = 5;
+      const MIN_RATIO = 0.6;
+      const newSugs = [];
+      for (const [level, c] of Object.entries(byLevel)) {
+        if (!c || c.total < MIN_TOTAL) continue;
+        const loose = c['先验偏松'] || 0;
+        const tight = c['先验偏紧'] || 0;
+        let dir = null;
+        if (loose / c.total >= MIN_RATIO) dir = 'loose';
+        else if (tight / c.total >= MIN_RATIO) dir = 'tight';
+        if (!dir) continue;
+        const n = dir === 'loose' ? loose : tight;
+        const say = dir === 'loose'
+          ? `梅花「${level}」档位实测 ${c.total} 次里 ${n} 次先验偏松 (高估成事率), 建议把该档位期望往紧里调`
+          : `梅花「${level}」档位实测 ${c.total} 次里 ${n} 次先验偏紧 (低估成事率), 建议把该档位期望往松里调`;
+        // 已有同档位的未决建议就不重提 (对齐 _suggestPromptImprovements 的去重逻辑)
+        const dup = this.promptSuggestions.find(s => s.role === 'meihua_prior' && s.level === level && s.status === 'pending');
+        if (dup) continue;
+        newSugs.push({
+          role: 'meihua_prior',
+          level,
+          type: 'prior_calibration',
+          total: c.total,
+          evidence: c,
+          suggestion: say + ' (不直接改课件档位, 等老板定)',
+          status: 'pending',
+          created_at: Date.now(),
+        });
+      }
+      if (newSugs.length > 0) {
+        this.promptSuggestions = [
+          ...this.promptSuggestions,
+          ...newSugs,
+        ];
+      }
+    } catch (e) {
+      console.warn('[l3] _calibratePrior failed:', e.message);
+    }
   }
   
   _inferPattern(task) {

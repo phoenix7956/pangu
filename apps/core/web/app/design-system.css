@@ -942,6 +942,22 @@
   background: none; cursor: pointer;
 }
 .model-pill:hover { border-color: var(--border-hover); color: var(--text); }
+.model-pill-name {
+  max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pg-status-stop {
+  font-size: var(--fs-meta); color: var(--text-dim);
+  border: 1px solid var(--border); border-radius: var(--r-pill);
+  padding: 3px 10px; background: none; cursor: pointer;
+}
+.pg-status-stop:hover:not(:disabled) { border-color: var(--border-hover); color: var(--text); }
+.pg-status-stop:disabled { opacity: .5; cursor: default; }
+.pg-chat-stop {
+  display: flex; align-items: center; gap: 6px; margin-top: 6px;
+}
+.pg-chat-stop .pg-status-stop {
+  border-color: var(--border); color: var(--text-dim);
+}
 .send {
   width: 32px; height: 32px; border-radius: var(--r-sm);
   background: var(--primary); color: var(--primary-foreground);

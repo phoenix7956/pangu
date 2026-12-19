@@ -127,9 +127,15 @@ function createWorkflow(input = {}) {
       const kind = s.kind || (s.requires_review ? 'review' : 'tool');
       if (!['tool', 'review'].includes(kind)) throw new Error('unsupported step kind: ' + kind);
       if (kind === 'tool' && !s.tool_name) throw new Error('tool_name required for ' + key);
-      const dependencies = Array.isArray(s.depends_on) ? s.depends_on : [];
+      const dependencies = Array.isArray(s.depends_on) ? s.depends_on.map(String) : [];
+      // 先校验再入 keys: 依赖当前 key 自身 = 自依赖。原来 keys.add(key) 在前,
+      // 步骤依赖自己也能建成功, 建好后 readyStep 永远等不到它 (它要依赖的"它自己"
+      // 不会先完成), 工作流挂到"no runnable step"才失败。自依赖在创建时拒掉, 报错点名。
+      if (dependencies.includes(key)) {
+        throw new Error('step ' + key + ' depends on itself');
+      }
       for (const dependency of dependencies) {
-        if (!keys.has(String(dependency))) {
+        if (!keys.has(dependency)) {
           throw new Error('dependency must refer to an earlier step: ' + dependency);
         }
       }
@@ -215,7 +221,21 @@ async function runOne() {
     try {
       const { TOOLS } = require('./tools');
       if (!TOOLS[step.tool_name]) throw new Error('tool not found: ' + step.tool_name);
-      outcome = await TOOLS[step.tool_name]({ context: { user: 'feng', sessionId: workflow.session_id, workflowId: workflow.id }, params: step.params });
+      // 2026-12-17: 取消信号 — cancelWorkflow 只改 DB 状态, 正在 await 的工具感知不到,
+      // 会继续写文件产生副作用。把 isCancelled 函数传进 context, 工具在长循环里可自查;
+      // await 返回后立即查一次, 若已取消就把本步标 pending 不落盘, runOne 下轮看到 cancelled 直接返回。
+      const _isCancelled = () => {
+        try { return db().prepare("SELECT status FROM workflows WHERE id=?").get(workflow.id)?.status === 'cancelled'; } catch (_) { return false; }
+      };
+      outcome = await TOOLS[step.tool_name]({
+        context: { user: 'feng', sessionId: workflow.session_id, workflowId: workflow.id, isCancelled: _isCancelled },
+        params: step.params,
+      });
+      if (_isCancelled()) {
+        d.prepare("UPDATE workflow_steps SET status='pending', completed_at=NULL WHERE id=?").run(step.id);
+        emit(workflow.id, 'step_cancelled', { step_key: step.step_key });
+        return workflow.id;
+      }
       if (!outcome || outcome.ok === false) throw new Error((outcome && outcome.error && (outcome.error.message || outcome.error.code)) || 'tool failed');
     } catch (error) {
       const latest = d.prepare('SELECT attempts,max_attempts FROM workflow_steps WHERE id=?').get(step.id);
@@ -223,11 +243,14 @@ async function runOne() {
       d.prepare("UPDATE workflow_steps SET status=?, error=?, completed_at=? WHERE id=?")
         .run(retry ? 'pending' : 'failed', String(error.message || error).slice(0, 1000), retry ? null : now(), step.id);
       if (retry) {
-        d.prepare("UPDATE workflows SET status='queued', retry_count=retry_count+1, updated_at=?, error=? WHERE id=?")
+        // 同 2026-12-17: 排除 cancelled, 重试期间被取消的工作流不能被复活。
+        d.prepare("UPDATE workflows SET status='queued', retry_count=retry_count+1, updated_at=?, error=? WHERE id=? AND status != 'cancelled'")
           .run(now(), String(error.message || error).slice(0, 1000), workflow.id);
         emit(workflow.id, 'step_retrying', { step_key: step.step_key, error: String(error.message || error) });
       } else {
-        d.prepare("UPDATE workflows SET status='failed', completed_at=?, updated_at=?, error=? WHERE id=?")
+        // 2026-12-17: 同 cancel 保护, 最终失败也不能覆盖 cancelled ——
+        // 工具 await 期间被 cancel, 随后工具失败且不重试, 旧代码把 cancelled 改回 failed。
+        d.prepare("UPDATE workflows SET status='failed', completed_at=?, updated_at=?, error=? WHERE id=? AND status != 'cancelled'")
           .run(now(), now(), String(error.message || error).slice(0, 1000), workflow.id);
         emit(workflow.id, 'workflow_failed', { step_key: step.step_key, error: String(error.message || error) });
       }
@@ -235,7 +258,10 @@ async function runOne() {
     }
     d.prepare("UPDATE workflow_steps SET status='completed', result=?, completed_at=? WHERE id=?")
       .run(JSON.stringify(outcome), now(), step.id);
-    d.prepare("UPDATE workflows SET status='queued', updated_at=?, error=NULL WHERE id=?").run(now(), workflow.id);
+    // 2026-12-17: 工具 await 期间用户可能已 cancelWorkflow (status → cancelled),
+    // 旧代码无条件设回 queued, 把 cancelled 覆盖掉, 工作流复活继续跑后续步骤。
+    // WHERE 子句排除 cancelled: 真被取消了就保持 cancelled, 不覆盖。
+    d.prepare("UPDATE workflows SET status='queued', updated_at=?, error=NULL WHERE id=? AND status != 'cancelled'").run(now(), workflow.id);
     saveCheckpoint(workflow.session_id, { round: step.id, taskInput: workflow.input, messages: [], lastToolCall: { name: step.tool_name, params: step.params } });
     goal.addProgress(workflow.session_id, '完成步骤: ' + step.title);
     emit(workflow.id, 'step_completed', { step_key: step.step_key, result: outcome });

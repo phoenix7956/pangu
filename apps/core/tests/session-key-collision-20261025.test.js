@@ -167,6 +167,8 @@ test('第92批 A3: 全仓不再有第二份「session id → 文件名」的清�
     'credentials.js',
     // 这个清洗的是**中文答案正文**, 用来把卦辞归一化后查表, 跟文件名/跟 session id 无关:
     'gua_answer_gate.js',
+    // 这个清洗的是 **opts.bits 位串** (只留 0/1, 用来起卦), 跟 session id 无关:
+    'gua_engine.js',
     // 这个清洗的是 **trace 文件的组合名** (<毫秒时间戳>-<agent>-<文件名>),
     //   trace 不是「按 session 分账」的文件 (名字里带毫秒时间戳, 两个会话不可能撞);
     //   其中 session id 那一段已经改成走 session_key 唯一真源了:

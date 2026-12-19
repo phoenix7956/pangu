@@ -45,7 +45,7 @@ const ROOT = path.join(__dirname, '..');
 const DISPATCHER = ['modules/j2_dispatcher.js', 'modules/subagent_runner.js']
   .map((f) => fs.readFileSync(path.join(ROOT, f), 'utf8'))
   .join('\n');
-const LOOP = fs.readFileSync(path.join(ROOT, 'modules', 'j2_agent_loop.js'), 'utf8');
+const LOOP = require('./helpers/j2_all_src').j2AllSrc();
 const CALLER = fs.readFileSync(path.join(ROOT, 'modules', 'llm_caller.js'), 'utf8');
 const SUBAGENT = fs.readFileSync(path.join(ROOT, 'agents', 'sub-agent.js'), 'utf8');
 

@@ -63,7 +63,16 @@ let _cache = null;
 let _cachePath = null;
 
 function load() {
+  // 2026-12-18 修 (老板截图「未报·后端补」): 后台补探是**另一个进程** (路由的 fire-and-forget)
+  // 把 ctx 写进 registry 文件的; 本进程若还持有 module-load 时的缓存, 就会拿旧内容当生产值,
+  // 导致「补探写盘了、读出来还是没数」。按文件 mtime 失效缓存, 让跨进程写入能被看到。
   const REGISTRY_PATH = registryPath();
+  try {
+    if (_cache && _cachePath === REGISTRY_PATH && _cache._mtime) {
+      const _now = fs.statSync(REGISTRY_PATH).mtimeMs;
+      if (_now !== _cache._mtime) { _cache = null; }  // 文件变了 → 重新读
+    }
+  } catch (_) {}
   // 缓存必须认路径: 测试改了 PANGU_REGISTRY_PATH 之后还拿着上一个路径的
   // 缓存, 就会把 temp 文件的内容当生产数据写回去 —— 那等于没隔离。
   if (_cache && _cachePath === REGISTRY_PATH) return _cache;
@@ -77,6 +86,7 @@ function load() {
     const parsed = tryParse();
     if (parsed) {
       _cache = parsed;
+      try { _cache._mtime = fs.statSync(REGISTRY_PATH).mtimeMs; } catch (_) {}
       return _cache;
     }
   } catch (e) {
@@ -98,6 +108,8 @@ function load() {
 
 function save() {
   if (!_cache) return;
+  // 写完记下自己的 mtime, 后续 load 不必重读
+  try { _cache._mtime = Date.now(); } catch (_) {}
   const REGISTRY_PATH = registryPath();
   try {
     const dir = path.dirname(REGISTRY_PATH);

@@ -488,6 +488,41 @@ async function handler(req, res) {
     } catch (e) { return json(res, { ok: false, error: e.message }, 500); }
   }
 
+  // 2026-12-12 老板「没办法强停」: 显式强停端点 — 直接掐同 session 正在跑的 loop。
+  //   不依赖「同 session 发新请求才会隐式 abort」那条路 (那条要求用户重新发一条消息,
+  //   而老板要的是「我现在就停, 不想再发一条」)。session_id 必填, 掐的是 _state.sessionAbort。
+  if (pathname === '/api/chat/stop' && req.method === 'POST') {
+    return readJsonBody(req, res, (err, body) => {
+      const _sid = String((body && body.session_id) || req.headers['x-session-id'] || '');
+      if (!_sid) return json(res, { ok: false, error: 'NO_SESSION_ID', hint: 'pass {session_id} in body or X-Session-Id header' }, 400);
+      try {
+        // 两个来源:
+        //   ① session_container.activeRound (per-session lock) — j2_agent_loop 每轮开始时 setActiveAbort,
+        //     结束时 clearActiveAbort; 在跑的 loop 一定在这里挂着
+        //   ② session state 上的 sessionAbort — 路由层拿不到的兜底
+        const _sc = require('../../modules/session_container').getContainer();
+        const _ab = (_sc && _sc.getActiveAbort ? _sc.getActiveAbort(_sid) : null);
+        if (_ab && !_ab.signal.aborted) {
+          _ab.abort('user_stop');
+          _sc.clearActiveAbort(_sid, _ab);
+          return json(res, { ok: true, session_id: _sid, stopped: true });
+        }
+        // 兜底: session state 上挂的 sessionAbort
+        try {
+          const _st = _sc.getState(_sid);
+          const _ab2 = _st && (_st.sessionAbort || _st.activeAbort);
+          if (_ab2 && !_ab2.signal.aborted) {
+            _ab2.abort('user_stop');
+            return json(res, { ok: true, session_id: _sid, stopped: true });
+          }
+        } catch (_) {}
+        return json(res, { ok: true, session_id: _sid, stopped: false, note: '该 session 没有正在跑的 loop' });
+      } catch (e) {
+        return json(res, { ok: false, error: e.message, session_id: _sid }, 500);
+      }
+    });
+  }
+
   // Diagnostics/state APIs used by the desktop control surfaces.
   //
   // 2026-10-14: harness 读出口。run_trace 落了一堆 jsonl 却没有接口能查, 等于
@@ -1264,6 +1299,9 @@ provider: useProvider,
 protocol: bodyProtocol || prior.protocol || 'openai',
 endpoint: String(bodyEndpoint).trim(),
 api_key: bodyApiKey || '',
+// 2026-12-17: 表单留空 key 时, 也带上 api_key_credential (走凭证库回落) —
+// 以前只传 endpoint + api_key, 凭证库那条路是断的。
+api_key_credential: parsed.api_key_credential || prior.api_key_credential || '',
 };
 } else {
 const seeds = (_config.llm.models || []).filter(m => m && m.provider === useProvider && providerCatalog.isRemoteOpenAICompatible(m));
@@ -1273,7 +1311,20 @@ return json(res, { ok: false, error: 'NO_REMOTE_PROVIDER_CONFIG' }, 400);
 seed = seeds[0];
 }
 // allowLocal: 显式指定 endpoint 时localhost 是合法目标 (mlx-serve / LM Studio / Ollama 都有 /v1/models)
-const result = await providerCatalog.listAccountModels(seed, _resolveApiKey, { allowLocal: explicit });
+// 2026-12-17: 表单显式填了 key 时, 直接拿表单 key 打上游 (明文路径),
+// 不走 _resolveApiKey (那会拿 provider 约定的凭证名去 credentials 查, 查不到就 401)。
+// 表单 key 留空时, 回落到「seed 自己带的凭证名/环境变量」(api_key_credential / api_key_env /
+// provider 约定名) —— 凭证库里有 LLM_SG_API_KEY 这种条目, 表单里填 endpoint 不填 key
+// 也该能拉通。
+const _keyFn = (seed.api_key && String(seed.api_key).trim())
+  ? (_m) => String(seed.api_key).trim()
+  : (_m) => {
+      const explicit = (seed.api_key_credential && String(seed.api_key_credential).trim())
+        || (seed.api_key_env && String(seed.api_key_env).trim());
+      const k = explicit ? require('../../modules/credentials').get(explicit) : null;
+      return k || _resolveApiKey(seed);
+    };
+const result = await providerCatalog.listAccountModels(seed, _keyFn, { allowLocal: explicit });
         if (!result.ok) return json(res, { ok: false, error: result.error, status: result.status }, 502);
         const normalizeId = (id) => String(id || '').trim().toLowerCase();
 const configured = new Set((_config.llm.models || []).filter(m => m.provider === useProvider).map(m => normalizeId(m.id)));
@@ -1293,7 +1344,12 @@ provider: useProvider,
 protocol: seed.protocol || 'openai',
             // R88-generic round 2.3: cap?.ctx 是 LLM capability sync 的静态 cache, 不是真 probe
             // 改走 registry 唯一真源
-            context_length: providerCtx || registry.getContextLength(id) || null,
+            // 2026-12-18 修 (老板截图): 上游 /models 不带 ctx (MiniMax 这类), registry 里有已 probe
+            // 的真值 (L3-input-probe / L0-gateway-upper) 时, 前端该显示那个数, 而不是「未报·后端补」。
+            // 旧代码用 getContextLength(id) 只查**精确** key, 而 registry 的 id 存的是原样大小写;
+            // provider 列表里同一大写 id 恰好对得上才命中, 大小写/下划线变体就漏 → 误报「未报」。
+            // 统一走 getModelInfo (内部 resolveKey 归一: 下划线/大小写), 消除这个洞。
+            context_length: providerCtx || registry.getModelInfo(id)?.context_length || null,
             _ctx_source: providerCtx ? 'provider-models-api' : (registry.getModelInfo(id)?.source || null),
             capabilities: ['chat', ...(capCaps.reasoning ? ['reasoning'] : []), ...(capCaps.tool ? ['tool'] : []), ...(capCaps.vision ? ['vision'] : [])],
             // 能力来源: models-dev (库里查到) / custom (库里没有 ⇒ 自定义兼容模式, 能力取模型条目自己的声明)
@@ -1303,7 +1359,27 @@ protocol: seed.protocol || 'openai',
             source: 'provider-account',
           };
         });
-return json(res, { ok: true, provider: useProvider, endpoint: result.endpoint, synced_at: new Date().toISOString(), models });
+        // 2026-12-18 (老板截图): 上游不带 ctx (MiniMax 这类) 且 registry 里也没数的模型,
+        // 「从上游获取」列表刷新时不补探 → 永远「未报 · 后端补」。这里对仍缺 ctx 的模型
+        // 后台 fire-and-forget 补探 (L0 网关400真上限 / L3 估算), 探到自动写 registry,
+        // 下次刷新列表就能看到数。只探没 ctx 的, 不重复探已有真值的。
+        const _missingCtx = models.filter(mm => !mm.context_length);
+        if (_missingCtx.length > 0) {
+          (async () => {
+            const probe = require('../../modules/model_probe');
+            for (const mm of _missingCtx) {
+              try {
+                const _key = _keyFn(seed);
+                if (!_key) throw new Error('NO_KEY: 拿不到 ' + seed.provider + ' 的 key (凭证库/表单都没), 补探跳过');
+                await probe.probeContextLength({ ...mm, api_key: _key });
+                console.log('[provider-models] 补探 ctx: ' + mm.id + ' → registry 已写');
+              } catch (_e) {
+                console.warn('[provider-models] 补探 ctx 失败 ' + mm.id + ':', _e.message);
+              }
+            }
+          })();
+        }
+return json(res, { ok: true, provider: useProvider, endpoint: result.endpoint, synced_at: new Date().toISOString(), models, probing: _missingCtx.map(mm => mm.id) });
       } catch (e) {
         return json(res, { ok: false, error: e.message }, 500);
       }
@@ -2100,9 +2176,18 @@ return json(res, { ok: true, provider: useProvider, endpoint: result.endpoint, s
     return res.end(JSON.stringify({ok: true, nodes: [{id: 'your-mac', role: 'primary', status: 'online'}]}));
   }
   if (pathname === '/modules' && req.method === 'GET') {
-    console.log('[modules-handler] hit, pathname=' + pathname + ' req.url=' + req.url);
     res.writeHead(200, {'Content-Type': 'application/json'});
-    return res.end(JSON.stringify({ok: true, modules: []}));
+    try {
+      const { TOOLS_SCHEMA } = require('../../modules/tools_schema.js');
+      const toolNames = Object.keys(TOOLS_SCHEMA || {});
+      return res.end(JSON.stringify({
+        ok: true,
+        modules: toolNames,
+        counts: { schema: toolNames.length },
+      }));
+    } catch (e) {
+      return res.end(JSON.stringify({ok: true, modules: [], error: e.message}));
+    }
   }
   if (pathname === '/skills' && req.method === 'GET') {
  // N1 wire: 返回 SkillRuntime 加载的 skills (没 wire 时回退空数组)
@@ -2214,8 +2299,22 @@ return json(res, { ok: true, provider: useProvider, endpoint: result.endpoint, s
   // ===== 2026-08-22: 前端 API 路由别名 (browser mode 兼容 + 部分缺失补齐) =====
   // /api/modules → /modules (legacy alias, inline 复用 handler)
   if (pathname === '/api/modules' && req.method === 'GET') {
-    res.writeHead(200, {'Content-Type': 'application/json'});
-    return res.end(JSON.stringify({ok: true, modules: []}));
+    // 2026-12-17: 不再永远空数组 —— 读真源 (tools_schema + tools 实现), 报出真模块清单。
+    try {
+      const { TOOLS_SCHEMA } = require('../../modules/tools_schema.js');
+      const toolNames = Object.keys(TOOLS_SCHEMA || {});
+      const { TOOLS } = require('../../modules/tools/index.js');
+      const implNames = TOOLS ? Object.keys(TOOLS) : [];
+      res.writeHead(200, {'Content-Type': 'application/json'});
+      return res.end(JSON.stringify({
+        ok: true,
+        modules: toolNames,
+        counts: { schema: toolNames.length, impl: implNames.length },
+      }));
+    } catch (e) {
+      res.writeHead(200, {'Content-Type': 'application/json'});
+      return res.end(JSON.stringify({ok: true, modules: [], error: e.message}));
+    }
   }
 
   // /api/license/status → /license/status (legacy alias)

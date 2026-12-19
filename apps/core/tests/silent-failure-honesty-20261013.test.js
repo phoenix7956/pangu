@@ -87,7 +87,7 @@ test('有 plan 但一步没完成且本轮 0 工具 → 仍然算零产出', () 
 });
 
 test('接线: 调用点必须走这个纯函数, 原地不能留一份旧文案', () => {
-  const src = stripComments(fs.readFileSync(path.join(__dirname, '../modules/j2_agent_loop.js'), 'utf8'));
+  const src = stripComments(require('./helpers/j2_all_src').j2AllSrc());
   assert.match(src, /_buildSilentFailureMsg\(rounds, effectiveRealToolsCalled, _planSnapshot\)/,
     '调用点应接上正确的工具计数 effectiveRealToolsCalled');
   // “但进度已落盘”只应该在裹函数里出现一次 (它是 hasProgress 分支的文案)

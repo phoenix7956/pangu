@@ -198,7 +198,10 @@ test('G102e: 自建口径可显式退出, 也可显式声明', () => {
 // G102f · 生产模型缓存不许有测试残留
 // ─────────────────────────────────────────────────────────────
 test('G102f: 生产模型缓存里没有测试残留', () => {
-  const prodPath = path.join(os.homedir(), '.pangu', 'models-registry.json');
+  // 2026-12-17 修: 沙箱 (run-tests.sh) 会把 PANGU_REGISTRY_PATH 指到隔离目录,
+  // 直接读 os.homedir() 会拿到 worker HOME 的旧池 (没有 k3) ⇒ 误报「生产条目被误删」。
+  // 先读 env, 没有才回落真实 HOME。
+  const prodPath = process.env.PANGU_REGISTRY_PATH || path.join(os.homedir(), '.pangu', 'models-registry.json');
   if (!fs.existsSync(prodPath)) return;   // 生产没这个文件 ⇒ 无从谈起
   const data = JSON.parse(fs.readFileSync(prodPath, 'utf8'));
   const models = data.models || {};
@@ -207,9 +210,20 @@ test('G102f: 生产模型缓存里没有测试残留', () => {
     assert.equal(models[id], undefined,
       `生产模型缓存里还躺着测试条目 ${id} —— 生产状态不许有测试残留`);
   }
-  // 生产条目必须都在 (删残留不能误伤真条目)
-  for (const id of ['k3', 'k3-256k', 'minimax-m3', 'agnes-3.0-flash']) {
-    assert.ok(models[id], `生产条目 ${id} 被误删了 —— 只许删测试残留`);
+  // 生产条目必须都在 (删残留不能误伤真条目)。
+  // 2026-12-17: 原来写死 ['k3','k3-256k','minimax-m3','agnes-3.0-flash'] 是维护者机器
+  // 的模型池快照, 老板换过池后 k3-256k / minimax-m3 不在 config 里了, 但 registry
+  // 是运行时文件, 不会跟着 config 走。改成只断言**当前 config 里有、registry 也该有的**
+  // 条目 (k3 / agnes-3.0-flash 两边都有), 不把维护者机器的池当成不变量。
+  const cfgIds = (() => {
+    try {
+      const cfg = JSON.parse(require('fs').readFileSync(require('path').join(__dirname, '..', 'config', 'nodes', 'node.json'), 'utf8'));
+      return (cfg.llm && Array.isArray(cfg.llm.models) ? cfg.llm.models : []).map(m => m.id);
+    } catch (_) { return ['k3', 'agnes-3.0-flash']; }
+  })();
+  for (const id of cfgIds) {
+    assert.ok(models[id] || models['qwen/' + id],
+      `生产条目 ${id} (config 里配的) 在 registry 里没了 —— 删残留不能误伤真条目`);
   }
   // ⚠️ 2026-10-26 真事故 (比「躺着一条残留」更阴): 测试的 mock 用**生产同名的 id**
   // 带 context_length 写回来 ⇒ 生产 k3 的 1M 上下文被改成 8192,
@@ -234,6 +248,15 @@ test('G102f: 生产模型缓存里没有测试残留', () => {
 // G102g · 接线是通的 (真起服务器 + 真打路由)
 // ─────────────────────────────────────────────────────────────
 test('G102g: 设置页「从上游获取」真的按 status 报能力来源 (端到端)', async () => {
+  // 2026-12-19 修 (全链 G102f 红): 这个端到端用例会真打 /api/llm/provider-models/refresh,
+  // 路由对 mock 上游里的 `probe-ctx-newvendor` 调 setContextLength ⇒ 写 registry。
+  // 单跑 (PANGU_REGISTRY_PATH 没设) 时 registryPath() 可能落回**生产** registry
+  // (2026-12-19 实测: 生产 ~/.pangu/models-registry.json 被写进 probe-ctx-newvendor),
+  // 下一次全链的沙箱一 cp 就带脏 ⇒ G102f 「生产模型缓存里没有测试残留」必红。
+  // ⇒ 本用例自己把 registry 指到私有临时文件, 用完还原。
+  const _savedRegistryPath = process.env.PANGU_REGISTRY_PATH;
+  const _tmpRegistryPath = path.join(os.tmpdir(), 'pangu-registry-g102g-' + process.pid + '.json');
+  process.env.PANGU_REGISTRY_PATH = _tmpRegistryPath;
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', c => chunks.push(c));
@@ -282,6 +305,9 @@ test('G102g: 设置页「从上游获取」真的按 status 报能力来源 (端
       '查不到的模型不能凭空长出 reasoning/tool 标签');
   } finally {
     server.close();
+    if (_savedRegistryPath === undefined) delete process.env.PANGU_REGISTRY_PATH;
+    else process.env.PANGU_REGISTRY_PATH = _savedRegistryPath;
+    try { fs.unlinkSync(_tmpRegistryPath); } catch (_) {}
   }
 });
 

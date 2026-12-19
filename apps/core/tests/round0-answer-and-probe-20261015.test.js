@@ -69,12 +69,13 @@ test('强逼工具闸门: 第 0 轮的干净直接回答必须被收下, 不再�
   assert.ok(forceAt > 0, '强逼工具分支必须存在');
   assert.ok(guardAt < forceAt, '守卫必须在强逼工具之前, 否则永远不会生效');
   // 谓词必须是模块级常量 —— 原 _PROMISE_RE 声明在 indent 12 的嵌套块里, 这里引用不到
-  assert.match(src, /^const _J2_PROMISE_TEXT_RE = \/让[\s\S]*?\/;$/m);
-  assert.match(src, /if \(round === 0 && !taskDoneAccepted && toolsUsed\.length === 0[\s\S]*?!_J2_PROMISE_TEXT_RE\.test\(textContent\)\) \{/);
+  const li = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_loop_init.js'), 'utf8');
+  assert.match(li, /^const _J2_PROMISE_TEXT_RE = \/让[\s\S]*?\;$/m);  assert.match(src, /if \(round === 0 && !taskDoneAccepted && toolsUsed\.length === 0[\s\S]*?!_J2_PROMISE_TEXT_RE\.test\(textContent\)\) \{/);
 });
 
 test('强逼工具闸门: 承诺型文本仍然要逼工具 (不能把"我来查一下"当答案放走)', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_agent_loop.js'), 'utf8');
+  // 拆分第23刀: _J2_PROMISE_TEXT_RE 在 j2_loop_init.js, 从那里取。
+  const src = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_loop_init.js'), 'utf8');
   const m = src.match(/^const _J2_PROMISE_TEXT_RE = \/(.+)\/;$/m);
   assert.ok(m, '_J2_PROMISE_TEXT_RE 必须能取到');
   const re = new RegExp(m[1]);

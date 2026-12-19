@@ -1207,7 +1207,8 @@ async function _j2ExecuteToolCalls(toolCalls, res, execOpts) {
               ts: Date.now()
             }) + '\n\n');
           } catch (e) { console.warn('[pangu] tool_call sse_write error:', e.message); }
-          const check = checkToolCall(tc.name, params, { cfgTools: _config.tools });
+          const _strict = Object.values(_config.agent.role_configs || {}).some(r => r.sandbox_strict === true);
+          const check = checkToolCall(tc.name, params, { cfgTools: _config.tools, sandboxStrict: _strict });
           if (!check.ok) {
             if (check.needs_approval) {
               try {
@@ -1268,7 +1269,8 @@ async function _j2ExecuteToolCalls(toolCalls, res, execOpts) {
     if (params.parallel_group) delete params.parallel_group;
     params._callCount = (toolCallCounters[tc.name] || 0);
     toolCallCounters[tc.name] = (toolCallCounters[tc.name] || 0) + 1;
-    const check = checkToolCall(tc.name, params, { cfgTools: _config.tools });
+    const _strict = Object.values(_config.agent.role_configs || {}).some(r => r.sandbox_strict === true);
+    const check = checkToolCall(tc.name, params, { cfgTools: _config.tools, sandboxStrict: _strict });
     if (!check.ok) {
  // §0.13 + §8.11: 盘古申请权限 → SSE 推送 approval_needed 给 Pangu UI 横幅
       if (check.needs_approval) {

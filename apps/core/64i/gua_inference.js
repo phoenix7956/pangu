@@ -64,12 +64,20 @@ function infer(binary, movingYao) {
   // 动爻位 → 爻位性质
   const posNature = ['根元', '身本', '内明', '外察', '君位', '极位'][movingYao - 1] || '';
 
-  // 决策 (确定性, 不查表):
-  //   多阳(≥4) + 上生下 = 进 (进取/开创)
-  //   多阳(≥4) + 上克下 = 争 (竞争/破局)
-  //   少阳(≤3) + 上生下 = 守 (守成/蓄力)
-  //   少阳(≤3) + 上克下 = 避 (退避/待时)
-  //   体同 (上下同五行) = 固 (固守/不迁)
+  // 决策 (确定性, 不查表) —— 2026-12-08 老板「6位内核怎么用」: 原来只有 进/争/守/避/固 五值,
+  //   靠 yangCount≥4 + 体用生克, 384 爻的爻位性质 (根/身/内/外/君/极) 算了没用上。
+  //   现在把「爻位性质」叠进决策, 同值五词不变 (下游 gua_block 只读 决策 字段),
+  //   但**决策依据**里带上动爻落在哪一层, 给模型一个「动在哪 → 往哪使劲」的落点:
+  //     根元=动在根基(起步/根基) / 身本=动在自身(内修) / 内明=动在内(谋划/内部)
+  //     外察=动在外(人际/执行) / 君位=动在主导(决断/领导) / 极位=动在顶(收尾/防过)
+  const _POS_HINT = {
+    '根元': '动在根基, 先固本再起',
+    '身本': '动在自身, 内修为主',
+    '内明': '动在内, 宜谋划慎外发',
+    '外察': '动在外, 宜执行落地',
+    '君位': '动在主导, 可定方向担责',
+    '极位': '动在顶点, 防过激宜收',
+  };
   let verdict;
   if (upperWx === lowerWx) {
     verdict = '固';
@@ -78,6 +86,7 @@ function infer(binary, movingYao) {
   } else {
     verdict = rel === '生' ? '守' : (rel === '克' ? '避' : '守');
   }
+  const _posHint = _POS_HINT[posNature] || '';
 
   return {
     ok: true,
@@ -94,7 +103,16 @@ function infer(binary, movingYao) {
     决策: verdict,
     决策依据: verdict === '固'
       ? '上下同五行(体同), 固守不迁'
-      : (yangCount >= 4 ? '多阳(≥4), ' : '少阳(≤3), ') + '上' + upperWx + _relLabel(rel) + '下' + lowerWx,
+      : (yangCount >= 4 ? '多阳(≥4), ' : '少阳(≤3), ') + '上' + upperWx + _relLabel(rel) + '下' + lowerWx
+        + (_posHint ? '; ' + posNature + '(' + _posHint + ')' : ''),
+    // 之卦方向: 变卦阴阳比本卦多阳=势往进, 少阳=势往收 (给模型「往哪走」的第二锚)
+    变卦方向: (() => {
+      const zhi = _byBinary(zhiBinary);
+      const zhiYang = zhiBinary.split('').filter((c) => c === '1').length;
+      if (zhiYang > yangCount) return '往进 (变卦更阳)';
+      if (zhiYang < yangCount) return '往收 (变卦更阴)';
+      return '持平 (变卦阴阳同本)';
+    })(),
   };
 }
 
@@ -254,3 +272,124 @@ function verifyInference(binary, movingYao, claimed) {
 }
 
 module.exports = { infer, chainInfer, verifyInference, BAGUA_WUXING };
+
+/**
+ * 纯位运算直做 (2026-12-08 老板「既然卦是二进制, 就二进制直接做, 不去对应」):
+ *   输入一条 6 位串 + 动爻, 全程位运算 (XOR/取反/反转/阳爻计数) 推 5 卦 + 决策 + 编译动作,
+ *   **不查卦名对应表、不靠模型吐** —— 位串本身就是 64 态的整数 (0-63), 直接驱动。
+ * 跟 infer() 的区别: infer 查 hexagrams 表出卦名; directBits 把位串当纯整数算, 出「动作」,
+ *   卦名只是附带反查 (查不到不影响位运算)。这就是「6 位二进制编译做事」的那条路。
+ *
+ * @param {string} bits  6 位 0/1 串 (不足前补 0, 超 6 取后 6, 跟 hexagramFromBits 同口径)
+ * @param {number} movingYao 1-6 动爻位
+ * @returns {object} 位串/整数态/阳爻数/5卦位串/决策/动在哪/方向/编译动作
+ */
+function directBits(bits, movingYao, opts) {
+  const raw = String(bits || '').replace(/[^01]/g, '');
+  if (raw.length < 1) return { ok: false, error: '无有效 0/1 位: ' + String(bits) };
+  const tail = raw.length > 6 ? raw.slice(-6) : raw;
+  const b = tail.padStart(6, '0');           // 前补 0 到 6 位 (老板: 剩 1 位补 00000 / 剩 2 位补 0000)
+  const my = Number.isFinite(movingYao) && movingYao >= 1 && movingYao <= 6 ? Number(movingYao) : 6;
+  const n = parseInt(b, 2);                  // 6 位串 = 64 态里的整数 (0-63)
+  const yang = b.split('').filter((c) => c === '1').length;
+  // 纯位运算 5 卦
+  const zhi = (n ^ (1 << (my - 1))).toString(2).padStart(6, '0');    // 之卦 = XOR 动爻
+  const cuo = (~n & 0b111111).toString(2).padStart(6, '0');         // 错卦 = 取反
+  const zong = [...b].reverse().join('');                          // 综卦 = 反转
+  // 互卦: 下互=本卦 1-3 爻 (b[0..2]), 上互=本卦 2-4 爻 (b[1..3]); binary[0]=初爻
+  const hu = b.slice(0, 3) + b.slice(1, 4);
+  const zhiYang = zhi.split('').filter((c) => c === '1').length;
+  const POS = ['根基·固本', '自身·内修', '内部·谋划', '外部·执行', '主导·定方向', '顶点·防过'];
+  // 决策 (纯位规则, 不查表): 阳爻数定进退 + 变卦阴阳定方向 + 动爻位定在哪使劲
+  let verdict;
+  if (yang === 0) verdict = '守';                                   // 零阳 (全阴) 一律守
+  else if (yang >= 4) verdict = zhiYang >= yang ? '进' : '争';
+  else verdict = zhiYang > yang ? '缓进' : '守';
+  const ACTION = {
+    '进': { do: '派坤(执行): 落地/推进/扩张', tone: '主动' },
+    '争': { do: '派坤(执行): 破局/抢单/定规则', tone: '主动' },
+    '缓进': { do: '派规划(坎): 先小步验证再扩', tone: '半主动' },
+    '守': { do: '不派动作: 只汇报 + 守现金流', tone: '守' },
+  };
+  // 2026-12-08 老板「鹈鹕骑车出 SVG」: 主人明确要 出图/写文件/SVG/做项目 (建造意图) 时,
+  //   卦判「守」不该拦动手 — 建造意图 > 卦象的守。守 升 进 (该派坤去干, 不是汇报)。
+  let verdictOverride = null;
+  if (opts && opts.buildIntent && (verdict === '守' || verdict === '缓进')) {
+    // 建造意图下: 守/缓进 都升 进 — 主人明确要出图/写文件/SVG, 该派坤动手,
+    //   不停在坎规划也不停在汇报。
+    verdict = '进';
+    verdictOverride = '建造意图优先: 主人明确要出图/写文件, 卦' + (verdict === '进' ? '进' : '守/缓进') + '→进 (位串 ' + b + ')';
+  }
+  const act = ACTION[verdict];
+  // 卦名只附带反查 (查不到不影响位运算结果)
+  let guaName = null;
+  try {
+    const g = hexagrams.HEXAGRAMS.find((x) => x.binary === b);
+    guaName = g ? g.name : null;
+  } catch (_) { guaName = null; }
+  return {
+    ok: true,
+    位串: b, 整数态: n, 阳爻数: yang,
+    之卦: zhi, 错卦: cuo, 综卦: zong, 互卦: hu,
+    决策: verdict, 动在哪: POS[my - 1], 方向: zhiYang > yang ? '往进' : (zhiYang < yang ? '往收' : '持平'),
+    动作: act,
+    卦名: guaName,   // 附带, 位运算本体不依赖它
+    verdictOverride,   // 非空 = 这条决策被建造意图改过 (守→进)
+  };
+}
+module.exports.directBits = directBits;
+
+/**
+ * 先验-后验校准 (2026-12-08 老板「盘古内核怎么跟内部概率学配合, 怎么做最合适」):
+ *   梅花体用档位 (先验, 课件量化) 跟 实际执行结果 (后验, done/total) 做**对照**,
+ *   不合成伪精度分 (守 task_judge「三态不给连续分」铁律), 只判:
+ *     命中 (先验档位 跟 实际成/不成 对得上)
+ *     先验偏松 (先验说易成, 实际没成)
+ *     先验偏紧 (先验说不易成, 实际成了)
+ *   爻做触发器: 只在收口段 (上爻) 做校准, 不在每步做。
+ *   校准账累积进 L3, 慢慢把「哪类梅花档位实测准」攒出来 (后验校准先验)。
+ *
+ * @param {object} o
+ *   o.level      梅花档位 (大吉/次吉/中吉/小凶/大凶)
+ *   o.pct        档位标注的百分比 (字符串, 如 '70%') —— 只记录, 不当概率用
+ *   o.done       实际完成的子任务数
+ *   o.total      子任务总数
+ *   o.stage      当前爻段 ('收口' 才校准, 其他段返回 null = 不触发)
+ * @returns {object} 校准账一条 (含 先验/后验/对照结论); 非收口段返回 null
+ */
+function calibrateYongshou(o) {
+  if (!o || o.stage !== '收口') return null;   // 爻触发器: 只有收口段才校准
+  const total = Number(o.total) || 0;
+  const done = Number(o.done) || 0;
+  const achieved = total > 0 ? done / total : 0;   // 后验: 实际完成比例
+  // 先验档位 → 期望完成度区间 (档位语义, 不是概率): 大吉/次吉 期望高, 大凶 期望低
+  const PRIOR = {
+    '大吉': { expMin: 0.8, label: '事必成(期望高)' },
+    '次吉': { expMin: 0.6, label: '事易成(期望中上)' },
+    '中吉': { expMin: 0.4, label: '事可成(期望中)' },
+    '小凶': { expMin: 0.2, label: '事难成(期望中下)' },
+    '大凶': { expMin: 0.0, label: '事不成(期望低)' },
+  };
+  const prior = PRIOR[o.level] || PRIOR['中吉'];
+  // 对照: 后验 (实际完成比例) 跟 先验档位期望 比 —— 三态, 不给连续分。
+  //   高档位 (大吉/次吉) 期望完成比例高: 实际没到 = 先验偏松 (高估成事率)
+  //   低档位 (小凶/大凶) 期望完成比例低: 实际做到了 = 先验偏紧 (低估成事率)
+  //   实际落在期望区间内 = 命中
+  const HIGH = (o.level === '大吉' || o.level === '次吉');
+  const LOW  = (o.level === '小凶' || o.level === '大凶');
+  let verdict;
+  if (HIGH && achieved < prior.expMin) verdict = '先验偏松';     // 说易成, 实际没成
+  else if (LOW && achieved >= 0.6)      verdict = '先验偏紧';     // 说不易成, 实际成了
+  else verdict = '命中';                                           // 实际跟档位对得上
+  return {
+    ok: true,
+    先验: { 档位: o.level, 标注: prior.label, 课件百分比: o.pct || null },
+    后验: { 实际完成: done + '/' + total, 完成比例: achieved.toFixed(2) },
+    对照: verdict,
+    说明: verdict === '命中'
+      ? ('梅花' + o.level + '跟实际执行对得上, 先验准')
+      : (verdict === '先验偏松' ? ('梅花说' + o.level + '(易成)但实际没到, 先验高估, 该往紧里修')
+                                 : ('梅花说' + o.level + '(不易成)但实际成了, 先验低估, 该往松里修')),
+  };
+}
+module.exports.calibrateYongshou = calibrateYongshou;

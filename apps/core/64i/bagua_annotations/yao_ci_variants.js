@@ -351,7 +351,13 @@ function assertYaoCiVariants(opts = {}) {
   //   私有树优先本机路径 (真源), 导出树 fallback 到切片。
   const _localSrc = require('path').join(require('os').homedir(),
     'Desktop', '易经', 'digest', '<course-source>', '完整版《易经》全文、全文翻译（上）.txt');
-  const _sliceSrc = require('path').join(__dirname, '..', '..', 'sources', 'xiang_ci_64.txt');
+  // 2026-12-17 修: 旧写 `..','..'` 解到 apps/core/sources/ (不存在),
+  // 切片真身在 64i/sources/。本地 _localSrc 在时永远走 _localSrc 不暴露;
+  // 换 HOME / 开源导出树 / CI 落到 _sliceSrc 时, 旧路径 readFileSync 抛错
+  // → srcText=null → 全部证据检查被静默跳过 (看门狗自己瞎了)。
+  // 2026-12-19 修: 象曰证据在《周易》原文切片 zhougui_shangjing.txt (小象辞),
+  //   不是 xiang_ci_64.txt (那只 64 条大象辞, 3 条 SRC_BROKEN 的 xiang_quote 全是小象)。
+  const _sliceSrc = require('path').join(__dirname, '..', 'sources', 'zhougui_shangjing.txt');
   const srcPath = opts.sourcePath !== undefined
     ? opts.sourcePath
     : (require('fs').existsSync(_localSrc) ? _localSrc : _sliceSrc);

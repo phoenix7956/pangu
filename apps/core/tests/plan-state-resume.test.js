@@ -149,8 +149,9 @@ test('N1: 自动续跑必须重置循环变量 round 且闸门是 taskDoneAccept
 });
 
 test('N1: 无 plan 但 checkpoint 有 active goal 时也应续跑 (静态守卫)', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_agent_loop.js'), 'utf8');
-  assert.ok(src.includes('_hasActiveTask'), '必须有 plan-less 任务续跑分支 (截图实案: 易经消化无 plan)');
+  // 拆分第22刀: _tryAutoResume 体 (含 _hasActiveTask plan-less 续跑分支) 搬进 j2_auto_resume.js。
+  const ar = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_auto_resume.js'), 'utf8');
+  assert.ok(ar.includes('_hasActiveTask'), '必须有 plan-less 任务续跑分支 (截图实案: 易经消化无 plan)');
 });
 
 test('budget recordTokens 真值入账 (C1 防回退)', () => {

@@ -75,7 +75,7 @@
 ## 已知的「不算漏洞」的行为
 
 - 磁盘上的会话 / 记忆库是**明文**的（单用户本机服务，没做加密）
-- 工具调用默认在沙箱严格模式下跑，但写文件类工具仍以你的身份执行
+- 工具调用**默认全放行**（2026-08-01 拍板，`sandbox.js:checkToolCall` 在 `PANGU_SANDBOX !== 'on'` 时直接 `{ok:true}`）。写文件类工具仍以你的身份执行。若 `agent.role_configs` 里任一将灵 `sandbox_strict: true`（`pangu-single.js` 聚合后传入 `checkToolCall` 的 `opts.sandboxStrict`），则强制进严格路径，与 `PANGU_SANDBOX=on` 等效——这是 2026-12-17 接上的假开关，之前 config 里写了但没人读。
 - `computer_use` 类工具需要 macOS 辅助功能授权 —— 这是系统授权，不是盘古绕过
 
 ## 依赖

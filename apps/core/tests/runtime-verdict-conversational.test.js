@@ -63,13 +63,13 @@ test('j2_agent_loop 静态守卫: 对话轮解锁块存在 (防回退)', () => {
   const path = require('path');
   const src = fs.readFileSync(path.join(__dirname, '../modules/j2_agent_loop.js'), 'utf8');
   assert.ok(src.includes('CONVERSATIONAL_UNBLOCK'), '缺 CONVERSATIONAL_UNBLOCK 对话轮解锁块');
-  assert.ok(src.includes('_lastBlockedFinal'), '缺 _lastBlockedFinal 被拦原文暂存');
+  assert.ok(src.includes('_finalFlag.last') || src.includes('_finalGuard'), '缺 _lastBlockedFinal 被拦原文暂存 (拆分第15刀改 _finalFlag)');
   // 2026-10-18: 条件前面加了 `!_isPlanOnlyTurn &&` (拆解轮不判对齐, 见
   // alignment-skip-planonly-20261018.test.js)。不变量没变 —— realToolsUsed.length > 0
   // 仍在, 其余条件一字未动, 所以这里只允许**前缀**多一个判据, 尾巴逐字钉死。
   // 写成"只要 realToolsUsed 还在就算过"是放水, 不许那么写。
   assert.ok(
-    /while \((?:!_isPlanOnlyTurn && )?_alignNudges < 2 && finalAlignmentBlocked && !finalText && !taskDoneAccepted && !_partialDeliveryOk && realToolsUsed\.length > 0\)/.test(src),
+    /while \((?:!_isPlanOnlyTurn && )?_alignNudges < 2 && (?:finalAlignmentBlocked|_finalFlag\.blocked) && !finalText && !taskDoneAccepted && !_partialDeliveryOk && realToolsUsed\.length > 0\)/.test(src),
     'ALIGNMENT_RETRY 未限工具任务轮 (realToolsUsed.length > 0 掉了, 或条件被改写)');
 });
 

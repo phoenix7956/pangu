@@ -1,7 +1,7 @@
 {
   "name": "pangu",
   "version": "1.0.0",
-  "description": "Pangu · 盘古 —— 通用 AI agent 内核: 64 卦 / 384 爻 / 阴阳五行 / 八将灵调度 / 自进化闭环",
+  "description": "Pangu \u00b7 \u76d8\u53e4 \u2014\u2014 \u901a\u7528 AI agent \u5185\u6838: 64 \u5366 / 384 \u723b / \u9634\u9633\u4e94\u884c / \u516b\u5c06\u7075\u8c03\u5ea6 / \u81ea\u8fdb\u5316\u95ed\u73af",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -19,7 +19,7 @@
     "start": "pnpm --filter @pangu/core start",
     "dev": "pnpm --filter @pangu/core dev",
     "selftest": "cd apps/core && node tests/tools_selftest.js",
-    "test": "cd apps/core && npm run test:chain"
+    "test": "cd apps/core && npm test"
   },
   "engines": {
     "node": ">=22"

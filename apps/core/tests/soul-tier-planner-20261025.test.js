@@ -536,18 +536,22 @@ test('变异 5: planner 档又拿到 priorCtx ⇒ 守卫必须响', () => {
   // 把注入函数里的作用域判断去掉 —— planner 就又会拿到别的主人的刀 prompt。
   // 这条变异守的是"机制"那一层 (不是取值处的短路),
   // 因为 _injectGlobalRulesOnce 有 4 个调用点, 少改一个就漏。
-  const broken = loopSrc.replace(
+  // 拆分第8刀: _prior 行现居 j2_context_inject.js, 变异体编译那个文件。
+  const _ctxPath = path.join(CORE, 'modules', 'j2_context_inject.js');
+  const _ctxSrc = fs.readFileSync(_ctxPath, 'utf8');
+  const broken = _ctxSrc.replace(
     "const _prior = (_scope === 'planner') ? '' : (priorCtx || '');",
     'const _prior = (priorCtx || \'\');');
-  assert.notEqual(broken, loopSrc, '变异没打中 —— 源码形态变了, 复核这条变异');
-  const m = new Module(LOOP_PATH, null);
-  m.filename = LOOP_PATH;
-  m.paths = Module._nodeModulePaths(path.dirname(LOOP_PATH));
-  m._compile(broken, LOOP_PATH);
-  const LOOP = m.exports;
+  assert.notEqual(broken, _ctxSrc, '变异没打中 —— 源码形态变了, 复核这条变异');
+  const m = new Module(_ctxPath, null);
+  m.filename = _ctxPath;
+  m.paths = Module._nodeModulePaths(path.dirname(_ctxPath));
+  m._compile(broken, _ctxPath);
+  const CtxMod = m.exports;
+  // 注入器现在从 j2_context_inject 直接拿 (主文件按名 require 回来, 行为不变)
   const FAKE = '# 跨会话上下文 (auto-injected from prior checkpoints)\n[Prior session 1/3] session_id=probe-old\n';
   const p = [{ role: 'system', content: 'ORIGINAL' }];
-  LOOP._injectGlobalRulesOnce(p, 0, FAKE, 'TAIL', 'planner', 'main');
+  CtxMod._injectGlobalRulesOnce(p, 0, FAKE, 'TAIL', 'planner', 'main');
   assert.ok(p[0].content.includes('probe-old'),
     '守卫没响 —— planner 档又拿到 priorCtx 了, 检查器竟然没发现');
 });
@@ -556,18 +560,21 @@ test('变异 6: main 档的 priorCtx 被误伤 ⇒ 守卫必须响', () => {
   // 反向守卫: 不能为了给 planner 减负, 把**主对话**的跨会话连续性也砍了。
   // 老板 2026-09-03 报的就是"没办法引用上一条 Session" ——
   // main 档的 priorCtx 少一段, 那条能力就断了, 而这种回归没有任何报错。
-  const broken = loopSrc.replace(
+  // 拆分第8刀: _prior 行现居 j2_context_inject.js, 变异体编译那个文件。
+  const _ctxPath6 = path.join(CORE, 'modules', 'j2_context_inject.js');
+  const _ctxSrc6 = fs.readFileSync(_ctxPath6, 'utf8');
+  const broken = _ctxSrc6.replace(
     "const _prior = (_scope === 'planner') ? '' : (priorCtx || '');",
     "const _prior = '';");
-  assert.notEqual(broken, loopSrc, '变异没打中 —— 源码形态变了, 复核这条变异');
-  const m = new Module(LOOP_PATH, null);
-  m.filename = LOOP_PATH;
-  m.paths = Module._nodeModulePaths(path.dirname(LOOP_PATH));
-  m._compile(broken, LOOP_PATH);
-  const LOOP = m.exports;
+  assert.notEqual(broken, _ctxSrc6, '变异没打中 —— 源码形态变了, 复核这条变异');
+  const m = new Module(_ctxPath6, null);
+  m.filename = _ctxPath6;
+  m.paths = Module._nodeModulePaths(path.dirname(_ctxPath6));
+  m._compile(broken, _ctxPath6);
+  const CtxMod = m.exports;
   const FAKE = '[Prior session 1/3] session_id=probe-old\n';
   const mm = [{ role: 'system', content: 'ORIGINAL' }];
-  LOOP._injectGlobalRulesOnce(mm, 0, FAKE, 'TAIL', 'main', 'main');
+  CtxMod._injectGlobalRulesOnce(mm, 0, FAKE, 'TAIL', 'main', 'main');
   assert.ok(!mm[0].content.includes('probe-old'),
     '守卫没响 —— main 档的 priorCtx 被误伤了, 检查器竟然没发现');
 });

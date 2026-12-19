@@ -75,10 +75,10 @@ test('③ TOOLS 表里 mcp__ 是 0 个 ⇒ native 路径不接 MCP 就必炸 (�
 });
 
 test('④ native 执行点必须走 mcp_tool_exec (不许裸 TOOLS[tc.name])', () => {
-  const src = readSrc('modules/j2_agent_loop.js');
-  // native 的执行器: _execToolWithPermission
+  // 拆分第14刀: native 执行器 _execToolWithPermission 搬进 j2_tool_exec.js, 主循环按名 require 回来。
+  const src = readSrc('modules/j2_tool_exec.js');
   const start = src.indexOf('async function _execToolWithPermission');
-  assert.ok(start > 0, '没找到 native 执行器 _execToolWithPermission —— 改名了的话先核这条');
+  assert.ok(start > 0, '没找到 native 执行器 _execToolWithPermission (j2_tool_exec) —— 改名了的话先核这条');
   const body = src.slice(start, start + 20000);
   // ⚠️ 只认**真正的调用点** (`TOOLS[tc.name]({ context`), 别撞上注释里那句
   //   "撞上 `TOOLS[tc.name](...)`" —— 那是给人看的, 不是代码 (断言报错先怀疑尺子)。

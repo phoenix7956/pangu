@@ -55,6 +55,8 @@ const read = (rel) => fs.readFileSync(path.join(CORE, rel), 'utf8');
 const DISPATCHER = read('modules/j2_dispatcher.js');
 const RUNNER = read('modules/subagent_runner.js');
 const LOOP = read('modules/j2_agent_loop.js');
+// 拆分第11刀: 心跳 (event: heartbeat) 发射点搬到 j2_heartbeat.js, 纳入事件契约扫描。
+const HB = read('modules/j2_heartbeat.js');
 const SHARED = read('modules/j2_loop_shared.js');
 const DISPATCH = DISPATCHER + '\n' + RUNNER;
 
@@ -106,7 +108,7 @@ function hasEvent(src, eventName) {
 
 test('活动事件一个都不能少: 服务端必须真的发出去', () => {
   // 少发一个 = 客户端有一段是死的。老板的原话: 「感觉盘古死了」。
-  const ALL = LOOP + '\n' + DISPATCH + '\n' + SHARED;
+  const ALL = LOOP + '\n' + DISPATCH + '\n' + SHARED + '\n' + HB;
   const required = [
     'tool_call',         // 工具调用
     'tool_result',       // 工具收口

@@ -150,21 +150,28 @@ const REAL_INPUT = '字幕製作人Zither Harp\n\n【重复提问·已答过】�
   const retryBlock = src.slice(src.indexOf('while (_alignNudges < 2'), src.indexOf('const _toolEvidenceMessages'))
   assert.ok(retryBlock.includes('recordTokenUsage'), 'ALIGNMENT_RETRY 重答必须记 token 用量');
   assert.ok(retryBlock.includes('_retryResult'), '重答结果须留引用以便取 usage');
-  // 修 7: 被吃答案必须落盘, 否则事后无法证明命中了哪条规则
-  assert.ok(src.includes('alignment-blocked.jsonl'), '被拦答案须落审计文件');
-  assert.ok(src.includes('blocked_final'), '审计记录须含被拦原文');
-  assert.ok(src.includes("alignment_question: _alignmentQuestion(userInput)"), '审计须记当时的对齐问题');
+  // 修 7: 被吃答案必须落盘, 否则事后无法证明命中了哪条规则。
+  // 拆分第21刀: 审计落盘体 (_auditBlocked, 含 alignment-blocked.jsonl / blocked_final /
+  // alignment_question 字段) 搬进 j2_final_guard.js 的 createAuditBlocked — 按真身所在文件判。
+  const guard = require('fs').readFileSync(require('path').join(__dirname, '..', 'modules', 'j2_final_guard.js'), 'utf8');
+  // 审计文件名真源在 state_paths.js (第 100 批收口), j2_final_guard 走 alignmentAuditFile() 落盘。
+  const sp = require('fs').readFileSync(require('path').join(__dirname, '..', 'modules', 'state_paths.js'), 'utf8');
+  assert.ok(sp.includes('alignment-blocked.jsonl'), '被拦答案须落审计文件 (state_paths 真源)');
+  assert.ok(guard.includes('blocked_final'), '审计记录须含被拦原文 (j2_final_guard)');
+  assert.ok(guard.includes("alignmentQuestion(userInput)"), '审计须记当时的对齐问题 (j2_final_guard)');
   const fbIdx = src.indexOf('const _noSummaryFallback');
   // 2026-10-24 (第 74 批): 原来这里 pin 的是字面量 `_auditBlocked('no_summary_fallback')`。
   // 第 74 批把 reason 改成**参数** (一次执行只记一笔账, 原来记两笔) ⇒ 字面量没了,
   // 但**意图不变**: fallback 分支必须触发审计。
   // 改法是断言**行为**而不是钉死某个字符串 —— 钉死字符串 = 给实现细节立碑,
   // 改对了反而红 (本仓库 tool-thrash-guard / tool-result-fidelity 已经吃过这个亏)。
+  // 拆分第12刀: _noSummaryFallback 工厂搬进 j2_delivery_fallback.js, 主循环按名 build。
+  //   build 行本身注入 _auditBlocked (审计函数), 断言 build 行含 _auditBlocked + 工厂名。
   const fbBlock = src.slice(fbIdx, fbIdx + 400);
-  assert.match(fbBlock, /_auditBlocked\(/,
-    'fallback 分支须触发审计 (_auditBlocked 必须在 _noSummaryFallback 里)');
-  assert.match(fbBlock, /_noSummaryFallback\s*=\s*\(reason\)/,
-    'reason 走参数 —— 一次执行只记一笔账, 按 reason 统计才不会翻倍');
+  assert.match(fbBlock, /_auditBlocked|noSummaryFallbackFactory\(_auditBlocked/,
+    'fallback 分支须触发审计 (build 行必须注入 _auditBlocked 或工厂名)');
+  assert.match(fbBlock, /noSummaryFallbackFactory\(_auditBlocked, _userPaths, _userPathMissed\)/,
+    'reason 走工厂参数 —— 一次执行只记一笔账, 按 reason 统计才不会翻倍');
 }
 
 // ── 修 8: 收口安全网 — 被"强逼工具"劫持的纯对话轮不该比不注入还差 ──────────────

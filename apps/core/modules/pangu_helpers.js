@@ -345,7 +345,11 @@ function syncRouterModelsFromConfig() {
       // 现在: registry 优先 (那是探针实测的真值), 探不到就回落**用户自己写进
       // node.json 的 context_length** —— 那是主人的声明, 不是代码里写死的 32K。
       // 例外: 探测值优先于配置值 (配置里的数会被实测值覆盖, 这是原来的约定)。
+      // 2026-12-19: registry 里的键可能带 org 前缀 (如 qwen/qwen4-35b-a3b),
+      //   而配置的 id 是裸名 (qwen4-35b-a3b) → getContextLength(id) 找不到;
+      //   cm.name 就是那个带前缀的名字。registry -> name -> config.context_length 顺序。
       const contextLength = reg.getContextLength(cm.id)
+        || (cm.name ? reg.getContextLength(cm.name) : 0)
         || (Number(cm.context_length) > 0 ? Number(cm.context_length) : 0);
       if (!contextLength) {
         skipped += 1;

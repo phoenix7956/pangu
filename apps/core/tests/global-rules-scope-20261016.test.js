@@ -185,7 +185,10 @@ test('worker 的身份行不能再写死"你是 Pangu" (同一个错: 提示词�
   // 工具, 有 64 卦内核, 能改自己的代码", 而它实际是 executor, 手上只有 17 个工具。
   // 和"提示词说有 127 个工具而 schema 只给 17 个"是一类错。
   assert.ok(LOOP_SRC.includes('_identityLineFor'), 'worker 身份必须按角色点名');
-  assert.match(LOOP_SRC, /你是 Pangu 的子 agent/);
-  assert.match(LOOP_SRC, /_readSelfKnowledge = \(scope\)/, '自我认知必须能按 scope 关掉');
+  // 拆分第8刀: 身份行/自我认知 字符串真源搬到 j2_context_inject.js, 主文件按名 require 回来。
+  const _ctxSrc = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_context_inject.js'), 'utf8');
+  assert.ok(_ctxSrc.includes('_identityLineFor'), '身份行工厂丢了 (j2_context_inject)');
+  assert.match(_ctxSrc, /你是 Pangu 的子 agent/, 'worker 身份行文案丢了 (j2_context_inject)');
+  assert.match(_ctxSrc, /_readSelfKnowledge = \(scope\)/, '自我认知必须能按 scope 关掉 (j2_context_inject)');
 });
 

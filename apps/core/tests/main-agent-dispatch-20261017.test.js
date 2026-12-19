@@ -122,8 +122,13 @@ test('T4 depends_on: null / 空串不许被当成下标 0', () => {
 test('T5 参数校验: 错角色 / 越界下标必须提前报错, 而不是派出去空跑', () => {
   const { validateTasks } = M('modules/dispatch_subagents_exec.js');
   assert.deepStrictEqual(
-    validateTasks([{ agent: 'li', task: 'a', depends_on: [0] }, { agent: 'kun', task: 'b' }]), [],
+    // 2026-12-17: 刀1 依赖自己 = 自依赖, DAG 永远等不到上游 (dagGuard 会把环降级全放行),
+    // 派发前必须拒。合法形状改成 刀1 依赖 刀2 (真·DAG), 旧用例里的 [0] 当时被当合法,
+    // 其实正是 2026-12-17 修的 bug 本体。
+    validateTasks([{ agent: 'li', task: 'a', depends_on: [1] }, { agent: 'kun', task: 'b' }]), [],
     '合法形状不该报错');
+  const selfDep = validateTasks([{ agent: 'li', task: 'a', depends_on: [0] }, { agent: 'kun', task: 'b' }]);
+  assert.match(selfDep.join(';'), /自依赖/, '自依赖 (depends_on 含自己) 必须报出来');
   const badRole = validateTasks([{ agent: 'nope', task: 'a' }, { agent: 'kun', task: 'b' }]);
   assert.strictEqual(badRole.length, 1, '未知角色必须报出来');
   assert.match(badRole[0], /nope/, '报错要带上那个错角色名');
@@ -355,25 +360,26 @@ test('T18 native 路径也必须拦下 dispatch_subagents (实跑踩中: 只拦 
   //
   // 为什么两轮假 loop 都没抓到: 它们打的是 legacy 分支。
   // 这条守卫存在的意义就是不许再有人只在一个分支上接线。
+  // 拆分第14刀: _execToolWithPermission 搬进 j2_tool_exec.js (native 路径唯一工具执行口),
+  // 主循环按名 require 回来。native 拦截守卫改读 j2_tool_exec.js; legacy 拦截仍留主循环。
+  const teSrc = SRC('modules/j2_tool_exec.js');
   const loop = SRC('modules/j2_agent_loop.js');
 
   // ① native 路径: _execToolWithPermission 必须有拦截, 且在撞 TOOLS[tc.name] 之前
-  const fnStart = loop.indexOf('async function _execToolWithPermission(');
-  assert.ok(fnStart > 0, '_execToolWithPermission 必须存在 (native 路径的唯一工具执行口)');
-  // 该函数体到下一个同缩进 function 定义为止。
-  // **必须剥掉注释再比位置** —— 我自己在解释这个坑的注释里就写了 `TOOLS[tc.name]`,
-  // 不剥的话守卫会拿注释里那处当执行点, 位置判据整个失去意义
-  // (这正是 T10 被自己注释误伤的同一个形状, 又踩了一次)。
+  const fnStart = teSrc.indexOf('async function _execToolWithPermission(');
+  assert.ok(fnStart > 0, '_execToolWithPermission 必须存在 (j2_tool_exec, native 路径唯一工具执行口)');
   const stripComments = (s) => s
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/^[ \t]*\/\/.*$/gm, '');
-  const fnBody = stripComments(loop.slice(fnStart));
+  const fnBody = stripComments(teSrc.slice(fnStart));
   const guardAt = fnBody.indexOf("tc.name === 'dispatch_subagents'");
   const tosAt = fnBody.indexOf('TOOLS[tc.name]');
   assert.ok(guardAt > 0, 'native 路径 (_execToolWithPermission) 必须拦 dispatch_subagents');
   assert.ok(tosAt > 0, '_execToolWithPermission 里应该还有 TOOLS[tc.name] 通用执行点');
   assert.ok(guardAt < tosAt,
     '拦截必须在 TOOLS[tc.name] **之前** —— 放在之后就等于没放 (实跑踩的就是这个)');
+  // 主循环仍按名 build 这个执行口 (搬走后没丢)。
+  assert.ok(loop.includes("_toolExec._execToolWithPermission"), '主循环没按名接 _execToolWithPermission (j2_tool_exec)');
 
   // ② legacy 路径那份不许被"优化"掉: 两条路互不相交, 少一个就有一个模型走不到
   const legacyGuard = loop.indexOf("if (tc.name === 'dispatch_subagents') _dispatchCalls.push(tc)");

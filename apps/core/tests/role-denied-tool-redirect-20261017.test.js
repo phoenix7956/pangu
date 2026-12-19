@@ -35,7 +35,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..');
-const LOOP_SRC = fs.readFileSync(path.join(ROOT, 'modules', 'j2_agent_loop.js'), 'utf8');
+const LOOP_SRC = require('./helpers/j2_all_src').j2AllSrc();
 const { _makeRoleDenyGuard } = require(path.join(ROOT, 'modules', 'j2_agent_loop.js'));
 
 test('W1 换参数重试照样计数 —— 这正是三道按参数分桶的闸门漏掉的那一维', () => {

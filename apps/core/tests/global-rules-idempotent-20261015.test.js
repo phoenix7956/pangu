@@ -91,30 +91,31 @@ test('判定粒度是整个数组: 别处已注入就不该再往目标消息上
 
 test('所有注入点都必须走幂等守卫, 不许有人绕过直接调 _getGlobalRules', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_agent_loop.js'), 'utf8');
-  // 守卫自己的实现里当然也有这个写法 (它就是那个"安全地拼一次"的地方),
-  // 先把它整段切掉, 只检查**其余**代码有没有绕过。
-  const _h0 = src.indexOf('function _injectGlobalRulesOnce');
-  const _h1 = src.indexOf('\n}', _h0);
-  const outsideGuard = src.slice(0, _h0) + src.slice(_h1 + 2);
+  // 拆分第8刀: 幂等守卫 _injectGlobalRulesOnce 搬到 j2_context_inject.js, 主文件按名 require 回来。
+  // "绕过"检查分两块: 主文件(调用点)不许直接拼 _getGlobalRules, 也不许各拼 _readSelfKnowledge;
+  // 守卫真身(那个"安全地拼一次"的地方)在 j2_context_inject.js, 单独读它。
+  const ctx = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_context_inject.js'), 'utf8');
   // 禁止**旧的绕过写法**: 直接往某条已有 system 消息上拼 _getGlobalRules。
   // 这正是叠 3 份的成因 —— 模型链 fallback 带着已注入的 messages 递归回来时走的这条。
-  const bypass = outsideGuard.match(/messages\[\w+\] = \{ \.\.\.messages\[\w+\], content: _getGlobalRules\([^)]*\)/g) || [];
+  const bypass = src.match(/messages\[\w+\] = \{ \.\.\.messages\[\w+\], content: _getGlobalRules\([^)]*\)/g) || [];
   assert.equal(bypass.length, 0,
     '还有 ' + bypass.length + ' 处直接往已有 system 消息上拼全局铁律, 会重复叠加');
-
-  // 3 处 = 守卫函数内部 1 处 + 两个 unshift 分支 (各自自带 some() 判定)。
-  const raw = (src.match(/_getGlobalRules\([^)]*\) \+ _readSelfKnowledge\([^)]*\)/g) || []).length;
-  assert.equal(raw, 3,
-    '直接拼 _getGlobalRules 的地方应只剩守卫内部 1 处 + unshift 2 处, 实际 ' + raw +
-    ' 处 —— 多出来的说明有新的注入点绕过了幂等守卫');
-  // 3 = 守卫函数定义 1 + 两个调用点 (不许有第三个调用点绕过)
-  assert.equal((src.match(/_injectGlobalRulesOnce\(messages,/g) || []).length, 3,
-    '两个"已存在 system 消息"的注入点都必须走幂等守卫');
+  // 拆分第8刀: unshift 兜底分支不再各拼 _readSelfKnowledge, 主文件 raw=0;
+  // 守卫内部 1 处现在在 j2_context_inject.js (合计仍 1)。
+  const rawMain = (src.match(/_getGlobalRules\([^)]*\) \+ _readSelfKnowledge\([^)]*\)/g) || []).length;
+  assert.equal(rawMain, 0,
+    '拆分第8刀: 主文件 unshift 不再各拼 _readSelfKnowledge, 应 0 处, 实际 ' + rawMain);
+  const rawCtx = (ctx.match(/_getGlobalRules\([^)]*\) \+ _readSelfKnowledge\([^)]*\)/g) || []).length;
+  assert.equal(rawCtx, 1,
+    '守卫内部应只有 1 处安全拼接 (j2_context_inject), 实际 ' + rawCtx);
+  // 2 个 "已存在 system 消息" 的注入点 (legacy/native) 都必须走幂等守卫。
+  assert.equal((src.match(/_injectGlobalRulesOnce\(messages,/g) || []).length, 2,
+    '两个"已存在 system 消息"的注入点都必须走幂等守卫, 实际 ' + (src.match(/_injectGlobalRulesOnce\(messages,/g) || []).length);
   // 两个 unshift 分支都必须走数组级判定
   assert.equal((src.match(/if \(!_hasGlobalRulesIn\(messages\)\)/g) || []).length, 2,
     '两个 unshift 注入点都必须先判定数组里是否已有全局铁律');
-  assert.equal((src.match(/function _hasGlobalRulesIn/g) || []).length, 1,
-    '_hasGlobalRulesIn 只应有一处实现, 不许各抄一份');
+  assert.equal((ctx.match(/function _hasGlobalRulesIn/g) || []).length, 1,
+    '_hasGlobalRulesIn 只应有一处实现 (j2_context_inject), 不许各抄一份');
 });
 
 test('不能因为幂等就把真内容弄丢: 第一条注入成功, 后一条原样不动', () => {

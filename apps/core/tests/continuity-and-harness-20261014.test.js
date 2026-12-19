@@ -264,9 +264,11 @@ test('E3 未配 token 预算时行为与旧码一致 (不默认开墙, 免得既
 test('C5 主循环入口必须接连续性, 且答复出口必须回写', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_agent_loop.js'), 'utf8');
   assert.ok(src.includes('j2-continuity'), '主循环必须有连续性接线并打日志 (现场靠这条日志确认是否生效)');
-  const emitIdx = src.indexOf('const emitFinalOnce');
-  const retIdx = src.indexOf("_sc.appendTurn(_sessionId, 'assistant'", emitIdx);
-  assert.ok(emitIdx > 0 && retIdx > emitIdx, '答复回写必须挂在 emitFinalOnce 上 (唯一答复出口)');
+  // 拆分第16刀: emitFinalOnce 出口搬进 j2_final_emit.js, 答复回写 (_sc.appendTurn) 现居那里。
+  // 主循环按名 build + 注入 _sessionId; 回写仍挂在出口上 (唯一答复出口, 意图不变)。
+  const feSrc = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_final_emit.js'), 'utf8');
+  assert.ok(feSrc.includes("_sc.appendTurn(_sessionId, 'assistant'"), 'j2_final_emit 出口丢了答复回写');
+  assert.ok(src.includes('_finalEmit.createFinalEmitter'), '主循环没按名 build emitFinalOnce (拆分第16刀)');
 });
 
 test('C6 子 agent 由 dispatcher 注入, 主循环不得重复注入 (两处都塞会双倍烧 token)', () => {

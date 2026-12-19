@@ -175,8 +175,7 @@ test('worker 档是 allowlist: 新加的 soul 块默认不进 worker (漏配的�
 test('j2_agent_loop 的每一处 LLM 调用都要带 soulScope (漏一处 = 那条路径白修)', () => {
   // 和 runtime_verdict 的 user_input 一个教训: 判定逻辑挂在 opts 上, **调用点**才决定
   // 它生不生效。少带一处, 那条路径上就还是全量 soul。
-  const src = require('fs').readFileSync(
-    require('path').join(__dirname, '..', 'modules', 'j2_agent_loop.js'), 'utf8');
+  const src = require('./helpers/j2_all_src').j2AllSrc();
   // 数法改成"找出每一个调用点, 看它自己带没带 soulScope" —— 原来靠 `await ` 前缀数,
   // 结果调用一旦被包进 Promise.race(带预算) 这种正当写法, 计数就漏掉它, 守卫反而失灵。
   // 意图是"一处都不许漏", 那就按意图查, 不按写法查。

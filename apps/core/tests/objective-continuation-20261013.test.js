@@ -95,13 +95,18 @@ test('现场回归: plan 未完成 + 答案无续作关键词 → 客观判据�
 test('单一真源: _tryAutoResume 与收口处共用 _objectiveWorkRemaining', () => {
   // 2026-10-17: 两处调用都补上了 { invocationStartedAt } (心跳是不是本次调用写的)。
   // 本护栏要钉的是"恰好两处调用、判据没被复制", 不是"不许带参数" —— 所以按调用形状匹配。
-  assert.equal((SRC.match(/_objectiveWorkRemaining\(_sessionId[^)]*\)/g) || []).length, 2,
+  // 拆分第22刀: _tryAutoResume 体搬进 j2_auto_resume.js, _objectiveWorkRemaining 的
+  // 「恰好两处调用」改跨两文件合计 (续跑体里一处 + 主循环收口 gate 一处)。
+  const AR_SRC = stripComments(fs.readFileSync(path.join(__dirname, '../modules/j2_auto_resume.js'), 'utf8'));
+  const arCalls = (AR_SRC.match(/_objectiveWorkRemaining\(_sessionId[^)]*\)/g) || []).length;
+  const loopCalls = (SRC.match(/_objectiveWorkRemaining\(_sessionId[^)]*\)/g) || []).length;
+  assert.equal(arCalls + loopCalls, 2,
     '必须恰好两处调用 (_tryAutoResume 内 + 收口 gate), 多处少处都说明判据被复制了');
-  assert.match(SRC, /if \(!_obj\.remaining\)/,
+  assert.match(AR_SRC, /if \(!_obj\.remaining\)/,
     '_tryAutoResume 的 skip 判据必须用这个函数的结果, 不能自己再读一遍 plan/checkpoint');
   // _tryAutoResume 内不得再直接 loadPlan/loadTaskCheckpoint 做未完成判定
-  const iCall = SRC.indexOf('_objectiveWorkRemaining(_sessionId');
-  const body = SRC.slice(SRC.indexOf('const _tryAutoResume'), SRC.indexOf('\n', iCall));
+  const iCall = AR_SRC.indexOf('_objectiveWorkRemaining(_sessionId');
+  const body = AR_SRC.slice(AR_SRC.indexOf('createAutoResume'), AR_SRC.indexOf('\n', iCall));
   assert.doesNotMatch(body, /_pending\.length === 0/,
     '_tryAutoResume 里不许再写一套 pending 判据');
 });

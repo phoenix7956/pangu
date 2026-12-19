@@ -138,17 +138,26 @@ test('G7 将灵 override 只能收紧, 不能放开', () => {
 // ---------- 二、接线 (三个执行点都要接上) ----------
 
 test('G8 主循环必须真的调 checkToolPermission', () => {
-  assert.match(LOOP_SRC, /checkToolPermission\(/,
-    'j2_agent_loop 必须调 permission_guard.checkToolPermission —— '
-    + '只把闸门写进 permission_guard.js = 对生产是死代码');
+  // 拆分第14刀: _execToolWithPermission (含档位闸 checkToolPermission) 整体搬进 j2_tool_exec.js,
+  // 主循环按名 require + 传 ctx 调它。接线守卫因此看两边:
+  //   ① 执行体 j2_tool_exec.js 里真调 checkToolPermission (闸门本体)
+  //   ② 主循环真调 _execToolWithPermission (闸门口子), 缺任一环 = 对生产是死代码
+  const TOOL_EXEC_SRC = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_tool_exec.js'), 'utf8');
+  assert.match(TOOL_EXEC_SRC, /checkToolPermission\(/,
+    'j2_tool_exec 必须调 permission_guard.checkToolPermission —— 只把闸门写进 permission_guard.js = 对生产是死代码');
+  assert.match(LOOP_SRC, /_execToolWithPermission\(/,
+    '主循环必须真的调 _execToolWithPermission —— 档位闸的执行体不在主循环链路里 = 死代码');
 });
 
 test('G9 档位闸必须排在人工审批闸之前', () => {
-  const gate = LOOP_SRC.indexOf('checkToolPermission(');
-  const ask = LOOP_SRC.indexOf('requirePermission(tc.name', gate);
-  assert.ok(gate > 0, '闸门得先存在');
+  // 两闸 (checkToolPermission 档位闸 / requirePermission 审批闸) 拆分第14刀后都长在
+  // j2_tool_exec.js 里, 顺序按该文件内先后判定。
+  const TOOL_EXEC = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_tool_exec.js'), 'utf8');
+  const gate = TOOL_EXEC.indexOf('checkToolPermission(');
+  assert.ok(gate > 0, '闸门得先存在于执行体 j2_tool_exec.js');
+  const ask = TOOL_EXEC.indexOf('requirePermission(', gate);
   assert.ok(ask > gate,
-    '只读档是**禁止**不是"问一下主人" —— 闸门必须早于审批');
+    '只读档是**禁止**不是"问一下主人" —— 档位闸必须早于审批闸');
 });
 
 test('G10 将灵与 legacy 那条路也必须接上', () => {
@@ -159,8 +168,11 @@ test('G10 将灵与 legacy 那条路也必须接上', () => {
 });
 
 test('G11 被拒必须返回 blocked:true + 独立标记', () => {
-  const idx = LOOP_SRC.indexOf('checkToolPermission(');
-  const seg = LOOP_SRC.slice(idx, idx + 2200);
+  // 拆分第14刀: 档位闸回灌体 (blocked:true / _permission_denied:true 结果对象) 在 j2_tool_exec.js。
+  const TOOL_EXEC = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_tool_exec.js'), 'utf8');
+  const idx = TOOL_EXEC.indexOf('checkToolPermission(');
+  assert.ok(idx > 0, '执行体里得先有档位闸');
+  const seg = TOOL_EXEC.slice(idx, idx + 2200);
   assert.match(seg, /blocked:\s*true/,
     '被拒要带 blocked:true, 否则 self-check 会把它当工具真失败, 逼模型换姿势重试同一刀');
   assert.match(seg, /_permission_denied:\s*true/,

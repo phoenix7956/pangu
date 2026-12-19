@@ -11,6 +11,11 @@ const SESSIONS_DIR = process.env.PANGU_SESSIONS_DIR || path.join(os.homedir(), '
 const ISSUES_ARCHIVED_DIR = path.join(DEFAULT_PANGU_HOME, '..', 'pangu', 'issues', 'archived');
 const CHECKPOINT_DIR = process.env.PANGU_CHECKPOINT_DIR || path.join(DEFAULT_PANGU_HOME, 'state', 'checkpoints');
 const OUTCOMES_DIR = process.env.PANGU_OUTCOMES_DIR || path.join(DEFAULT_PANGU_HOME, 'state', 'outcomes');
+// 2026-12-17: 状态 retention 扩展 — harness runs / ledger / memory backups 之前无人清理,
+// 64 天攒出 133M + 51M + 379M 只增不减。
+const HARNESS_RUNS_DIR = path.join(DEFAULT_PANGU_HOME, 'state', 'harness', 'runs');
+const LEDGER_DIR = path.join(DEFAULT_PANGU_HOME, 'state', 'ledger');
+const MEMORY_BACKUPS_DIR = path.join(DEFAULT_PANGU_HOME, 'memory', 'backups');
 const REPO_ROOT = process.env.PANGU_REPO_ROOT || path.join(__dirname, '..', '..', '..');
 
 // 默认阈值
@@ -21,6 +26,9 @@ const DEFAULTS = {
   checkpoint_max_age_days: 7,    // ck 超 7 天删 (P0-1 30min 是 fresh, 7d 是 housekeeping)
   outcome_max_age_days: 90,      // outcomes 90 天删
   outcome_max_file_mb: 10,       // 单 jsonl 超 10MB 滚动
+  harness_runs_max_age_days: 30,  // harness trace runs 30 天删 (老 run 只增不减, 133M 的根)
+  ledger_max_age_days: 90,        // ledger 90 天删 (跟 sessions 一档, 比 issues 长)
+  memory_backup_max_age_days: 30, // memory backups 30 天删 (379M 的根, main.sqlite 本体不动)
 };
 
 /**
@@ -58,6 +66,24 @@ async function runAll(opts = {}) {
   results.push({
     name: 'repair_queue',
     ..._cleanupRepair(cfg),
+  });
+
+  // 6. harness runs (2026-12-17: trace 文件 25310 个 / 133M 无清理机制)
+  results.push({
+    name: 'harness_runs',
+    ..._cleanupHarnessRuns(cfg),
+  });
+
+  // 7. ledger
+  results.push({
+    name: 'ledger',
+    ..._cleanupLedger(cfg),
+  });
+
+  // 8. memory backups (main.sqlite 本体不动, 只清 backups)
+  results.push({
+    name: 'memory_backups',
+    ..._cleanupMemoryBackups(cfg),
   });
 
   const total_removed = results.reduce((s, r) => s + (r.removed || 0), 0);
@@ -182,6 +208,60 @@ function _cleanupRepair(cfg) {
   return { ok: true, removed, before: files.length, after: files.length - removed };
 }
 
+function _cleanupHarnessRuns(cfg) {
+  if (!fs.existsSync(HARNESS_RUNS_DIR)) return { ok: true, removed: 0, reason: 'no harness runs dir' };
+  const files = fs.readdirSync(HARNESS_RUNS_DIR).filter(f => f.endsWith('.jsonl') || f.endsWith('.json'));
+  const now = Date.now();
+  const maxAgeMs = (cfg.harness_runs_max_age_days ?? 30) * 86400 * 1000;
+  let removed = 0;
+  for (const f of files) {
+    try {
+      const st = fs.statSync(path.join(HARNESS_RUNS_DIR, f));
+      if (now - st.mtimeMs > maxAgeMs) {
+        fs.unlinkSync(path.join(HARNESS_RUNS_DIR, f));
+        removed++;
+      }
+    } catch (_) {}
+  }
+  return { ok: true, removed, total_files: files.length };
+}
+
+function _cleanupLedger(cfg) {
+  if (!fs.existsSync(LEDGER_DIR)) return { ok: true, removed: 0, reason: 'no ledger dir' };
+  const files = fs.readdirSync(LEDGER_DIR).filter(f => f.endsWith('.json'));
+  const now = Date.now();
+  const maxAgeMs = (cfg.ledger_max_age_days ?? 90) * 86400 * 1000;
+  let removed = 0;
+  for (const f of files) {
+    try {
+      const st = fs.statSync(path.join(LEDGER_DIR, f));
+      if (now - st.mtimeMs > maxAgeMs) {
+        fs.unlinkSync(path.join(LEDGER_DIR, f));
+        removed++;
+      }
+    } catch (_) {}
+  }
+  return { ok: true, removed, total_files: files.length };
+}
+
+function _cleanupMemoryBackups(cfg) {
+  if (!fs.existsSync(MEMORY_BACKUPS_DIR)) return { ok: true, removed: 0, reason: 'no memory backups dir' };
+  const files = fs.readdirSync(MEMORY_BACKUPS_DIR);
+  const now = Date.now();
+  const maxAgeMs = (cfg.memory_backup_max_age_days ?? 30) * 86400 * 1000;
+  let removed = 0;
+  for (const f of files) {
+    try {
+      const st = fs.statSync(path.join(MEMORY_BACKUPS_DIR, f));
+      if (now - st.mtimeMs > maxAgeMs) {
+        fs.rmSync(path.join(MEMORY_BACKUPS_DIR, f), { recursive: true, force: true });
+        removed++;
+      }
+    } catch (_) {}
+  }
+  return { ok: true, removed, total_files: files.length };
+}
+
 /**
  * 当前状态统计 (dry-run, 不删)
  */
@@ -220,4 +300,4 @@ function stats() {
   return s;
 }
 
-module.exports = { runAll, stats, DEFAULTS, SESSIONS_DIR, ISSUES_ARCHIVED_DIR, CHECKPOINT_DIR, OUTCOMES_DIR };
+module.exports = { runAll, stats, DEFAULTS, SESSIONS_DIR, ISSUES_ARCHIVED_DIR, CHECKPOINT_DIR, OUTCOMES_DIR, HARNESS_RUNS_DIR, LEDGER_DIR, MEMORY_BACKUPS_DIR };

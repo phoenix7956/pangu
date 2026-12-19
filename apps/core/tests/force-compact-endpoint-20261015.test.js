@@ -145,8 +145,10 @@ test('idle 自动压缩那条路没坏: watchdog 和消费者用的是同一批 
   // 防止有人把「HTTP 端点改成当场压」顺手改成「把队列彻底删了」——
   // 空闲自动压缩依赖的正是 markRoundActivity -> requestForceCompact -> 主循环消费这条链。
   const src = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_agent_loop.js'), 'utf8');
-  assert.ok(src.indexOf('_sessionLastRoundAt.set(sessionId, Date.now())') >= 0,
-    'markRoundActivity 必须在, 否则 watchdog 判定不出 idle');
+  // 拆分第8刀: _markRoundActivity 搬到 j2_context_inject.js, watchdog 判定 idle 的这句在那。
+  const ctx = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_context_inject.js'), 'utf8');
+  assert.ok(ctx.indexOf('_sessionLastRoundAt.set(sessionId, Date.now())') >= 0,
+    'markRoundActivity 必须在 (j2_context_inject), 否则 watchdog 判定不出 idle');
   assert.ok(src.indexOf('if (_forceCompactQueue.has(_sessionId))') >= 0,
     '主循环里的队列消费点必须保留');
   assert.ok(src.indexOf('resetRoundsAfterCompaction') >= 0, '预算续命逻辑必须保留');

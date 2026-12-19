@@ -470,7 +470,15 @@ if (_approvalCleanupInterval.unref) _approvalCleanupInterval.unref();
 function checkToolCall(name, params, opts) {
   // 2026-08-01 老板拍: "沙箱都没有必要, 防御的越狠出事越大" — 默认全放行
   // 实证: cwd 白名单/审批 gate 引爆 self_correct→plan_failed 死锁。PANGU_SANDBOX=on 可拉回
-  if (process.env.PANGU_SANDBOX !== 'on') {
+  //
+  // 2026-12-17: sandbox_strict 假开关接上。node.json 里 agent.role_configs 每个将灵
+  // 都有 sandbox_strict: true, 但 modules/ 里没人读它 — 设置页的「严格沙箱」开关
+  // 形同虚设。现在: 任何 role_config.sandbox_strict === true 就强制进严格路径,
+  // 和 PANGU_SANDBOX=on 等效。这样老板在设置页切到 strict 模式时, 真有约束了。
+  // opts.sandboxStrict 由 pangu-single.js 从 node.json 的 agent.role_configs 里
+  // 聚合 (任一将灵 sandbox_strict=true 就 true) 传进来。
+  const _strictFromConfig = !!(opts && opts.sandboxStrict);
+  if (process.env.PANGU_SANDBOX !== 'on' && !_strictFromConfig) {
     // H5 fix: 默认放行是老板明拍, 但需醒目提示 (每进程只打一次), 避免"以为有沙箱其实没有"
     if (!checkToolCall._warnedOff) {
       checkToolCall._warnedOff = true;

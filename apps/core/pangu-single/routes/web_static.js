@@ -103,6 +103,10 @@ const MIME = {
   '.webp': 'image/webp',
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2',
+  // vendor/ 随包分发的许可与说明 (README.md / plotly 的 LICENSE.txt) ——
+  //   第三方归属声明必须能被人打开看到, 所以这两个扩展名也在白名单里。
+  '.md': 'text/markdown; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
 };
 
 /**

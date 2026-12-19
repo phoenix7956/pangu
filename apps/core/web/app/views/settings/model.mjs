@@ -38,6 +38,7 @@ export async function render(root) {
   let presets = [];
   let selectedPreset = '';
   let upstream = [];
+  let _probeIds = new Set();
   let upstreamMsg = null;
   let upstreamLoading = false;
   let saving = false;
@@ -139,8 +140,15 @@ export async function render(root) {
         const r = el('button', { class: 'pg-upstream-row', type: 'button' });
         r.appendChild(el('span', { class: 'pg-upstream-name' }, um.name || um.id));
         r.appendChild(el('span', { class: 'pg-upstream-id mono' }, um.id));
-        r.appendChild(el('span', { class: 'pg-upstream-ctx' },
-          um.context_length ? Math.round(um.context_length / 1024) + 'K · 官方' : '未报 · 后端补'));
+        // 2026-12-19 (老板截图): 标签按 ctx 真源显示, 不笼统喊「官方」——
+      //   provider-models-api / L1-models-field 才是官方; L3/L0/L4 是探出来的, 该说「探测」。
+      //   没 ctx 但后端正在补探 (r.probing 里有它) → 显示「探测中…」, 不再误导成「没这个数」。
+      const _probeLabel = (src) => (src === 'provider-models-api' || src === 'L1-models-field')
+        ? '官方' : (src ? ('探测·' + src) : '探测');
+      r.appendChild(el('span', { class: 'pg-upstream-ctx' },
+          um.context_length
+            ? Math.round(um.context_length / 1024) + 'K · ' + _probeLabel(um._ctx_source || 'provider-models-api')
+            : (_probeIds.has(um.id) ? '探测中…' : '未报 · 后端补')));
         r.appendChild(elHTML('span', { class: 'pg-upstream-add' },
           iconHTML('plus', 12) + '<span>加池</span>'));
         r.addEventListener('click', () => addUpstreamModel(um));
@@ -454,15 +462,20 @@ export async function render(root) {
       });
       if (r && r.ok && Array.isArray(r.models)) {
         upstream = r.models;
+        _probeIds = new Set(Array.isArray(r.probing) ? r.probing : []);
         upstreamMsg = {
           kind: 'success',
           text: '✓ 上游获取 ' + r.models.length + ' 个模型 (' + ((r && r.endpoint) || provider) + ')',
         };
       } else {
-        upstreamMsg = {
-          kind: 'error',
-          text: '✗ ' + ((r && r.error) || '上游获取失败, 该 provider 可能没配 key'),
-        };
+        // 2026-12-17: HTTP 状态码翻译成人话, 不再裸显示「HTTP_401」。
+        const _raw = (r && r.error) || '上游获取失败, 该 provider 可能没配 key';
+        let _msg = _raw;
+        if (_raw === 'HTTP_401' || _raw === 'HTTP_403') _msg = 'API Key 无效或无权限 — 请检查密钥是否过期 / 复制完整';
+        else if (_raw === 'HTTP_404') _msg = '端点地址不存在 — 请检查 base URL 拼写';
+        else if (_raw === 'HTTP_502' || _raw === 'HTTP_503' || _raw === 'HTTP_504') _msg = '上游服务暂时不可用, 稍后重试';
+        else if (_raw.startsWith('ENOTFOUND') || _raw.startsWith('ECONNREFUSED') || _raw.startsWith('ECONNRESET')) _msg = '网络不通 — 本机到 ' + _raw.split(' ')[0] + ' 解析/连接失败';
+        upstreamMsg = { kind: 'error', text: '✗ ' + _msg };
       }
     } catch (e) {
       upstreamMsg = { kind: 'error', text: '✗ ' + (e.message || '上游获取异常') };

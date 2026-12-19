@@ -136,20 +136,22 @@ test('前提: 父会话没有 checkpoint 时, countFilesTouched 仍能数出子 
 // 不走 j2 循环), 读一个不存在的文件恒得 undefined。这两处的差别不在"缓不缓存",
 // 在"这个文件到底存不存在"。
 test('j2 的续命判据读的是 j2 自己写进 checkpoint 的那个计数', () => {
-  const src = stripComments(fs.readFileSync(path.join(__dirname, '../modules/j2_agent_loop.js'), 'utf8'));
+  const src = stripComments(fs.readFileSync(path.join(__dirname, '../modules/j2_auto_resume.js'), 'utf8'));
   assert.match(src,
     /const _filesNow = \(typeof _prev\.files_touched_count === 'number'\) \? _prev\.files_touched_count : 0;/,
     '续命判据的读数应来自 checkpoint 里 j2 自己写的字段');
 });
 
 test('j2 存回去的基线跟比较用的是同一个字段', () => {
-  const src = stripComments(fs.readFileSync(path.join(__dirname, '../modules/j2_agent_loop.js'), 'utf8'));
+  const src = stripComments(fs.readFileSync(path.join(__dirname, '../modules/j2_auto_resume.js'), 'utf8'));
   assert.match(src,
     /files_at_last_resume: \(typeof _prev\.files_touched_count === 'number'\) \? _prev\.files_touched_count : 0,/,
     '基线和读数不同源 → 差值恒无意义, 这正是 2026-10-13 打脸那版的病根');
 });
 
 test('j2 写进 checkpoint 的那个计数必须来自账本真源', () => {
+  // 拆分第22刀前这段在主循环; 写盘计数 (countDistinctFilesTouched → files_touched_count)
+  // 真身一直在主循环轮末 block (j2_agent_loop.js L1666/L1673), 不在 _tryAutoResume 体里。
   const src = stripComments(fs.readFileSync(path.join(__dirname, '../modules/j2_agent_loop.js'), 'utf8'));
   // 2026-10-13 更新: 账本真源不变 (仍是 task_ledger, ee2bf33/4ddc373), 但投影换了 ——
   // countFilesTouched 数**写盘事件数**, 子 agent 把同一批文件重写 100 多次就能灌水

@@ -214,7 +214,9 @@ function snapshot(sessionId) {
       rounds: Math.round(b.rounds / b.limits.max_rounds * 1000) / 10,
       tokens: Math.round(b.tokens / b.limits.max_tokens * 1000) / 10,
       wall: Math.round(elapsed / b.limits.max_wall_ms * 1000) / 10,
-      tool_calls: Math.round(b.toolCalls / b.limits.max_tool_calls * 1000) / 10,
+      // 2026-12-17: max_tool_calls 9 月已去掉熔断维度, DEFAULTS 里删了,
+      // 但 snapshot 还在读它 → NaN。改成 null (没上限就是没百分比), 调用方按 null 处理。
+      tool_calls: b.limits.max_tool_calls ? Math.round(b.toolCalls / b.limits.max_tool_calls * 1000) / 10 : null,
     },
     exceeded: b.exceeded || null,
     warnings: b.warnings,

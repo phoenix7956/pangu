@@ -46,8 +46,12 @@ const pkg = require(path.join(CORE, 'package.json'));
 //   后面 **27 段 (328 段里的最后 27 个测试文件) 根本没跑**, 而报告里看不出来。
 //   ⇒ 「全量绿」的结论是假的。这条链自己必须先把这个坑堵上。
 const chain = require('./helpers/chain_cmd').chainCommand();
-const entries = (chain.match(/node --test ([^\s&|]+)/g) || [])
-  .map((s) => s.replace(/^node --test /, ''))
+// 2026-12-17: 段落表里混用了 `node --test X` 和 `node tests/X` 两种写法
+// (旧段入口用 `node tests/...` 没 `--test`)。旧守卫只认 `--test` 前缀,
+// 于是 63 个文件被误判「没挂链」——实际它们在链里 (runner 按段跑, 两种都有效)。
+// 改成两种都认。
+const entries = (chain.match(/node (?:--test )?(tests\/[^\s&|']+)/g) || [])
+  .map((s) => s.replace(/^node (?:--test )?/, ''))
   // 2026-10-28 (第 134 批): 链被包进 `sh -c '...'` 做生产隔离 (测试不许写生产盘),
   //   收尾那个单引号会被正则吃进最后一个文件名 ⇒ 守卫误报「引用了不存在的文件」。
   //   ⇒ 解析时剥掉 shell 引号 —— 守卫的**意图**(每个被引用的测试文件都存在)

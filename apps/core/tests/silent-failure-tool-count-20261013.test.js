@@ -20,7 +20,7 @@ const fs = require('node:fs');
 // 危害: 主人刚看到一堆工具在跑, 紧接着被告知"已做工具: 0 (无)" ——
 //       进度显示自相矛盾, 主人无法判断该不该说"继续", 断点续跑也就无从判断。
 // ===========================================================================
-const SRC = fs.readFileSync(require.resolve('../modules/j2_agent_loop.js'), 'utf8');
+const SRC = require('./helpers/j2_all_src').j2AllSrc();
 
 // 2026-10-13 更新: 文案已抽成纯函数 _buildSilentFailureMsg(rounds, toolsUsed, planSnapshot),
 // 工具计数与名清单都由这个入参渲染。形式变了, **意图不变**:

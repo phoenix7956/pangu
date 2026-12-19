@@ -25,7 +25,7 @@ const path = require('path');
 const CORE = path.join(__dirname, '..');
 const TJ = require(path.join(CORE, '64i', 'bagua_annotations', 'task_judge.js'));
 const SC = require(path.join(CORE, 'modules', 'summary_completion.js'));
-const loopSrc = fs.readFileSync(path.join(CORE, 'modules', 'j2_agent_loop.js'), 'utf8');
+const loopSrc = require('./helpers/j2_all_src').j2AllSrc();
 const codeOnly = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').split('\n')
   .filter((l) => !/^\s*\/\//.test(l)).join('\n');
 

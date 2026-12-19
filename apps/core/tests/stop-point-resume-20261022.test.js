@@ -229,30 +229,45 @@ test('接线: 工具 wuxing_judge 判完会落停点', () => {
 });
 
 test('接线: 续跑循环读停点, 两条路径都在轮首清', () => {
+  // 拆分第22刀: _tryAutoResume (续跑体, 含 consultForResume 读停点) 搬进 j2_auto_resume.js。
   const src = fs.readFileSync(path.join(CORE, 'modules', 'j2_agent_loop.js'), 'utf8');
-  assert.ok(src.includes('consultForResume'), '续跑侧没读停点 —— 判过的「停」拦不住任何东西');
+  const ar = fs.readFileSync(path.join(CORE, 'modules', 'j2_auto_resume.js'), 'utf8');
+  assert.ok(ar.includes('consultForResume'), '续跑侧 (j2_auto_resume) 没读停点 —— 判过的「停」拦不住任何东西');
   // 现场核实过: native 每轮写 checkpoint, **legacy 一轮都不写**
-  // → 清理不能指望被 checkpoint 写顺手覆盖, 两条 for 循环都得显式挂。
-  const nativeLoop = src.slice(src.indexOf('for (let round = 0; useNative'));
-  const legacyLoop = src.slice(src.indexOf('for (let round = 0; !useNative'));
-  assert.ok(nativeLoop.includes('clearStopPoint'), 'native 轮首没清停点');
-  assert.ok(legacyLoop.includes('clearStopPoint'), 'legacy 轮首没清停点 (它每轮不写 checkpoint, 清不了就永远清不掉)');
-  // 清理必须在 consult 之前发生 (轮首 vs 轮末)
-  assert.ok(nativeLoop.indexOf('clearStopPoint') < nativeLoop.indexOf('consultForResume')
-    || src.indexOf('consultForResume') < src.indexOf('clearStopPoint'),
-  '轮首清理与续跑读停点的相对顺序被改坏了');
+  // → 清理不能指望被 checkpoint 写顺手覆盖, 两条分支都得显式挂。
+  // 2026-12-17 第3步: 两个 for 合成了一个 for + if (useNative) / else。
+  // 2026-12-17 第3步第二刀: 轮首清停点抽成共享 _roundPrelude (两个分支都调它)。
+  // 测试改成找 _roundPrelude 里的 clearStopPoint + 两个分支都在调它。
+  // 拆分第10刀: _roundPrelude 工厂搬进 j2_round.js, clearStopPoint 现居那个文件。
+  // 主文件按名 build, 两个分支都调 → 工厂体 (j2_round.js) 必须含 clearStopPoint。
+  const round = fs.readFileSync(path.join(CORE, 'modules', 'j2_round.js'), 'utf8');
+  assert.ok(round.includes('clearStopPoint'), 'j2_round 工厂里没 clearStopPoint — 轮首清停点被删了');
+  assert.ok(src.includes('_roundPreludeFactory'), '主文件没按名 build _roundPrelude (拆分第10刀)');
+  // 主文件里两个分支都在调 _roundPrelude() (按名 build 回来), 数它出现次数 = 2 (native+legacy)。
+  const callSite = src.indexOf('_roundPrelude();', src.indexOf('_roundPreludeFactory'));
+  const nativeCallCount = callSite >= 0 ? 1 : 0;
+  const legacyCallCount = src.indexOf('_roundPrelude();', callSite + 10) >= 0 ? 1 : 0;
+  assert.ok(nativeCallCount === 1 && legacyCallCount === 1,
+    'native (' + nativeCallCount + ') 和 legacy (' + legacyCallCount + ') 分支必须都在调 _roundPrelude');
+  // 2026-12-17 第3步第二刀: 清停点抽进 _roundPrelude (循环前定义), 轮首调它。
+  // 顺序判据: _roundPrelude 的定义位置 (循环体之前) 早于循环 for — 这样轮首才先于轮末 consult。
+  const forAt = src.indexOf('for (let round = 0; round < maxRounds');
+  assert.ok(src.indexOf('_roundPrelude') < forAt,
+    '_roundPrelude 定义必须在 for 循环之前 — 轮首清停点得在循环体里才跑得了');
 });
 
 test('接线: 换向档要带换向内容进续跑指令 (不然白判)', () => {
-  const src = fs.readFileSync(path.join(CORE, 'modules', 'j2_agent_loop.js'), 'utf8');
-  assert.ok(src.includes("verdict === 'redirect'"), '换向档没接 —— 判了等于没判');
-  assert.ok(src.includes('六格判局 · 换向'), '换向内容没进续跑指令');
+  // 拆分第22刀: 换向档 (redirect) 带换向内容进续跑指令, 体在 j2_auto_resume.js。
+  const ar = fs.readFileSync(path.join(CORE, 'modules', 'j2_auto_resume.js'), 'utf8');
+  assert.ok(ar.includes("verdict === 'redirect'"), '换向档没接 —— 判了等于没判');
+  assert.ok(ar.includes('六格判局 · 换向'), '换向内容没进续跑指令');
 });
 
 test('接线: 停点要给用户看见 (不许只进日志)', () => {
-  const src = fs.readFileSync(path.join(CORE, 'modules', 'j2_agent_loop.js'), 'utf8');
-  assert.ok(src.includes('六格判局 · 停'), '停点原文没进收口消息');
-  assert.ok(src.includes('想继续就说'), '停点消息没告诉用户怎么解锁 —— 会变成静默失败');
+  // 拆分第22刀: 停点原文进收口消息 (六格判局 · 停) 在 j2_auto_resume.js。
+  const ar = fs.readFileSync(path.join(CORE, 'modules', 'j2_auto_resume.js'), 'utf8');
+  assert.ok(ar.includes('六格判局 · 停'), '停点原文没进收口消息');
+  assert.ok(ar.includes('想继续就说'), '停点消息没告诉用户怎么解锁 —— 会变成静默失败');
 });
 
 test('接线: 主提示写明长任务里走一步判断一步 (建了没接 = 白建)', () => {

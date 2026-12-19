@@ -20,7 +20,7 @@ const path = require('node:path');
 const LC_PATH = path.join(__dirname, '../modules/llm_caller.js');
 const LOOP_PATH = path.join(__dirname, '../modules/j2_agent_loop.js');
 const lcSrc = fs.readFileSync(LC_PATH, 'utf8');
-const loopSrc = fs.readFileSync(LOOP_PATH, 'utf8');
+const loopSrc = require('./helpers/j2_all_src').j2AllSrc();
 
 function initLlc() {
   for (const k of Object.keys(require.cache)) {

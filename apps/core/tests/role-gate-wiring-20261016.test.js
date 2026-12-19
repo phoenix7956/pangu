@@ -24,18 +24,29 @@ const LOOP_SRC = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_agent
 
 // ---------- 第一刀: 闸门必须接在真实执行点上 ----------
 
+// 拆分第14刀: 工具执行口 _execToolWithPermission (含角色闸 checkRoleAction) 整体搬进 j2_tool_exec.js,
+// 主循环按名 require + 传 ctx 调它。接线守卫因此看两边: ① 执行体真调 checkRoleAction (闸门本体),
+// ② 主循环真调 _execToolWithPermission (闸门口子), 缺任一环 = 死代码。
+const TOOL_EXEC_SRC = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_tool_exec.js'), 'utf8');
+// 拆分第22刀: 无进展/上限续跑判据 (_resumes>1 / _resumes>_autoResumeMax) 体在 j2_auto_resume.js。
+const AR_SRC = fs.readFileSync(path.join(__dirname, '..', 'modules', 'j2_auto_resume.js'), 'utf8');
+
+
 test('W1 j2 主循环必须真的调 checkRoleAction —— 只写在 sub-agent.js 里等于没有', () => {
   // 这条是整组测试的核心。前一刀 (2026-10-14) 加闸门时只改了 sub-agent.js,
   // 而子 agent 全部走 j2_agent_loop, 于是那道闸门在生产上一次都没触发过。
-  assert.match(LOOP_SRC, /checkRoleAction\(_roleForThisLoop/,
-    'j2_agent_loop 必须用本轮真实角色 (_roleForThisLoop) 调 checkRoleAction; '
-    + '只在 sub-agent.js 里调 = 对真实子 agent 是死代码');
+  // 第14刀后闸门本体在 j2_tool_exec, 主循环按名调 _execToolWithPermission — 两边都要钉死。
+  assert.match(TOOL_EXEC_SRC, /checkRoleAction\(_roleForThisLoop/,
+    'j2_tool_exec 必须用本轮真实角色 (_roleForThisLoop) 调 checkRoleAction; 只在 sub-agent.js 里调 = 对真实子 agent 是死代码');
+  assert.match(LOOP_SRC, /_execToolWithPermission\(/,
+    '主循环必须真的调 _execToolWithPermission —— 角色闸的执行体不在主循环链路里 = 死代码');
 });
 
 test('W2 闸门必须放在 sandbox / 审批之前 —— 关掉沙箱不等于授权删文件', () => {
-  const gate = LOOP_SRC.indexOf('checkRoleAction(_roleForThisLoop');
-  const ask = LOOP_SRC.indexOf('requirePermission(tc.name', gate);
-  assert.ok(gate > 0, '闸门得先存在');
+  // 第14刀后角色闸与审批闸同在 j2_tool_exec.js, 按该文件内先后判定。
+  const gate = TOOL_EXEC_SRC.indexOf('checkRoleAction(_roleForThisLoop');
+  const ask = TOOL_EXEC_SRC.indexOf('requirePermission(tc.name', gate);
+  assert.ok(gate > 0, '闸门得先存在于执行体 j2_tool_exec.js');
   assert.ok(ask > gate,
     '只读边界必须早于人工审批 —— 老板关掉 sandbox / 改成 bypassPermissions, '
     + '都不该让只读角色拿到写权限');
@@ -44,8 +55,9 @@ test('W2 闸门必须放在 sandbox / 审批之前 —— 关掉沙箱不等于�
 test('W3 越界必须返回 blocked:true, 让下游知道这是"被拒"不是"工具坏了"', () => {
   // 不带 blocked 的话, 2681 行的 self-check 会把它当工具真失败,
   // 逼模型换姿势重试同一刀 —— 那是另一种空转。
-  const seg = LOOP_SRC.slice(LOOP_SRC.indexOf('checkRoleAction(_roleForThisLoop'), 
-    LOOP_SRC.indexOf('checkRoleAction(_roleForThisLoop') + 1600);
+  // 第14刀: 角色闸回灌体在 j2_tool_exec.js, 窗口按该文件算。
+  const seg = TOOL_EXEC_SRC.slice(TOOL_EXEC_SRC.indexOf('checkRoleAction(_roleForThisLoop'),
+    TOOL_EXEC_SRC.indexOf('checkRoleAction(_roleForThisLoop') + 1600);
   assert.match(seg, /blocked:\s*true/,
     '越界返回要带 blocked:true, 否则 self-check 逼模型重试');
   assert.match(seg, /_role_denied:\s*true/,
@@ -55,8 +67,9 @@ test('W3 越界必须返回 blocked:true, 让下游知道这是"被拒"不是"�
 test('W4 判定自身抛错时按拒绝处理 (fail-closed)', () => {
   // 内部出错返回 ok:true = 把「注释 ≠ 隔离」这个坑换个地方再挖一遍,
   // 而且这次连日志都不会有。
-  const seg = LOOP_SRC.slice(LOOP_SRC.indexOf('checkRoleAction(_roleForThisLoop'),
-    LOOP_SRC.indexOf('checkRoleAction(_roleForThisLoop') + 1600);
+  // 第14刀: 角色闸 try/catch 回灌体在 j2_tool_exec.js, 窗口按该文件算。
+  const seg = TOOL_EXEC_SRC.slice(TOOL_EXEC_SRC.indexOf('checkRoleAction(_roleForThisLoop'),
+    TOOL_EXEC_SRC.indexOf('checkRoleAction(_roleForThisLoop') + 1600);
   assert.match(seg, /catch\s*\(\s*_\w*\s*\)\s*\{[\s\S]*?fail-closed/,
     '判定异常必须 fail-closed 拒绝, 不能放行');
 });
@@ -76,8 +89,8 @@ test('W5 现场那条 cat > 命令, 在 j2 路径上现在必须被拒', () => {
 test('W6 无进展检查必须发生在「每次续跑前」, 不能只在用满上限后', () => {
   // 锚在 `if (` 上而不是裸字符串: 上面那段注释里就写了 `_resumes > _autoResumeMax`,
   // 拿裸字符串 indexOf 会抢到注释, 断言就成了永远为假的摆设 (踩坑日志第 2 条)。
-  const gateIdx = LOOP_SRC.indexOf('if (_resumes > 1) {');
-  const limitIdx = LOOP_SRC.indexOf('if (_resumes > _autoResumeMax) {');
+  const gateIdx = AR_SRC.indexOf('if (_resumes > 1) {');
+  const limitIdx = AR_SRC.indexOf('if (_resumes > _autoResumeMax) {');
   assert.ok(gateIdx > 0, '缺「每次续跑前」的无进展检查');
   assert.ok(limitIdx > gateIdx,
     '提前检查必须排在上限检查之前 —— 否则前 N 次续跑照样白烧 (现场就是白烧了 3 次)');
@@ -85,8 +98,8 @@ test('W6 无进展检查必须发生在「每次续跑前」, 不能只在用满
 
 test('W7 第一次续跑没有可比基线, 必须放行', () => {
   // 基线缺失时猜一个 = 误杀真长任务。宁可多跑一轮, 不可把长任务掐死。
-  const start = LOOP_SRC.indexOf('if (_resumes > 1) {');
-  const seg = LOOP_SRC.slice(start, start + 1500);
+  const start = AR_SRC.indexOf('if (_resumes > 1) {');
+  const seg = AR_SRC.slice(start, start + 1500);
   assert.match(seg, /_doneAtPre >= 0 \|\| _filesAtPre >= 0/,
     '基线缺失 (-1) 要跳过判定放行, 不能默认判成「无进展」');
 });
@@ -94,16 +107,16 @@ test('W7 第一次续跑没有可比基线, 必须放行', () => {
 test('W8 提前检查必须复用同一对基线字段, 不新增第二套状态', () => {
   // 今天踩过的坑: 同一判据抄多处 = 迟早只改一处。
   // 提前检查和上限检查必须读写的还是 done_at_last_resume / files_at_last_resume。
-  const start = LOOP_SRC.indexOf('if (_resumes > 1) {');
-  const seg = LOOP_SRC.slice(start, start + 1500);
+  const start = AR_SRC.indexOf('if (_resumes > 1) {');
+  const seg = AR_SRC.slice(start, start + 1500);
   assert.match(seg, /done_at_last_resume/, '必须读同一个 done 基线字段');
   assert.match(seg, /files_at_last_resume/, '必须读同一个 files 基线字段');
 });
 
 test('W9 有进展的长任务仍然能续跑 (提前检查不许变成新的掐死)', () => {
   // 收窄谓词把真需求砍掉是今天的第 5 个坑, 自己写的回归用例必须抓住它。
-  const start = LOOP_SRC.indexOf('if (_resumes > 1) {');
-  const seg = LOOP_SRC.slice(start, start + 1500);
+  const start = AR_SRC.indexOf('if (_resumes > 1) {');
+  const seg = AR_SRC.slice(start, start + 1500);
   assert.match(seg, /_planProgressPre = _donePre > _doneAtPre/,
     'plan done 步数增长 = 有进展, 必须放行');
   assert.match(seg, /_fileProgressPre = _filesPre > _filesAtPre/,
@@ -113,8 +126,8 @@ test('W9 有进展的长任务仍然能续跑 (提前检查不许变成新的掐
 });
 
 test('W10 无进展收口时不能把计数加 1 —— 收口不该推进度', () => {
-  const start = LOOP_SRC.indexOf('if (_resumes > 1) {');
-  const seg = LOOP_SRC.slice(start, start + 1500);
+  const start = AR_SRC.indexOf('if (_resumes > 1) {');
+  const seg = AR_SRC.slice(start, start + 1500);
   assert.match(seg, /auto_resumes:\s*_resumes - 1/,
     '判为无进展直接返回 false 时, 计数要写回原值, 否则下一轮又从更高的数起步');
 });

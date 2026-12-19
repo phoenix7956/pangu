@@ -51,14 +51,13 @@ test('S1 native 的 onText 必须把 token 推给前端 (断点1: 之前只攒�
 });
 
 test('S2 heartbeat 后端在发、前端必须收 (断点2: 前端匹配数 0 等于没发)', () => {
-  assert.match(LOOP_SRC, /event: heartbeat/, '后端仍在推 heartbeat');
-  // 2026-10-26: 载荷必须带 phase —— 客户端靠它区分"还在跑"和"这一轮结束了"。
-  // (原来这条断言在前端: "必须只收 phase==active"。现在改成服务端契约:
-  //  服务端必须**发得出** phase, 否则客户端无从判断。)
-  const at = LOOP_SRC.indexOf('event: heartbeat');
-  const seg = LOOP_SRC.slice(Math.max(0, at - 600), at + 600);
-  assert.match(seg, /phase/,
+  // 拆分第11刀: 心跳发射点 (event: heartbeat + phase 载荷) 搬到 j2_heartbeat.js。
+  const HB = fs.readFileSync(path.join(__dirname, '..' , 'modules', 'j2_heartbeat.js'), 'utf8');
+  assert.match(HB, /event: heartbeat/, '后端仍在推 heartbeat');
+  assert.match(HB, /phase/,
     '断点2: heartbeat 载荷必须带 phase —— 客户端要靠它分"还在跑"和"结束了"');
+  // 主循环仍按名 build 心跳工厂 (发射点没丢)。
+  assert.ok(LOOP_SRC.includes('_heartbeatFactory.start'), '主循环没 build 心跳工厂 (j2_heartbeat)');
 });
 
 test('S3 tool_call 载荷形状必须对上 (断点3: 后端发 {calls:[...]}, 前端只认 {id,name})', () => {

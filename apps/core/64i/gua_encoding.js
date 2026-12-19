@@ -42,6 +42,63 @@ for (const g of require('./hexagrams').HEXAGRAMS) {
   // 直接用 8 纯卦的 binary 反查
 }
 
+// 3 位二进制 → 八卦号 (1-8) 反查 (BAGUA_CODE 的逆)。
+// 2026-12-08 (老板「模型每吐 3 个二进制, 能不能被 64i 转化且转对」):
+//   模型出的是 3 个 0/1 位 (= 一个经卦 3 爻), 但 toHexagram 只收 1-8 卦号,
+//   缺「3位 → 卦号」这层转化。这里补上 (确定性查表, 零幻觉):
+//   bitsToNum('101')=3(离), '111'→1(乾) ... 位串非 3 位/非 0/1 → 0 (调用方拒收)。
+const CODE_TO_NUM = {};
+for (const n in BAGUA_CODE) CODE_TO_NUM[BAGUA_CODE[n]] = Number(n);
+function bitsToNum(bits) {
+  if (typeof bits !== 'string' || bits.length !== 3) return 0;
+  if (!/^[01]{3}$/.test(bits)) return 0;
+  return CODE_TO_NUM[bits] || 0;
+}
+
+/**
+ * 一个经卦的 3 位二进制 → 八卦 (老板要的「3 个二进制能不能被 64i 转对」)。
+ * @param {string} bits 3 位 0/1 (初爻在最低位/最右), 如 '101'=离
+ * @returns 成功 {ok, num, name, symbol}; 失败 {ok:false, error}
+ */
+function trigramFromBits(bits) {
+  const num = bitsToNum(bits);
+  if (!num) return { ok: false, error: '位串无效 (需 3 位 0/1): ' + String(bits) };
+  const TRIGRAM_NAMES = { 1: '乾', 2: '兑', 3: '离', 4: '震', 5: '巽', 6: '坎', 7: '艮', 8: '坤' };
+  const TRIGRAM_SYMBOL = { 1: '☰', 2: '☱', 3: '☲', 4: '☳', 5: '☴', 6: '☵', 7: '☶', 8: '☷' };
+  return { ok: true, num, name: TRIGRAM_NAMES[num], symbol: TRIGRAM_SYMBOL[num], code: bits };
+}
+
+/**
+ * 两个 3 位串 (上卦 3 位 + 下卦 3 位) → 64 卦。
+ * @param {string} upperBits 上卦 3 位
+ * @param {string} lowerBits 下卦 3 位
+ */
+function fromTrigramBits(upperBits, lowerBits) {
+  const u = trigramFromBits(upperBits);
+  const l = trigramFromBits(lowerBits);
+  if (!u.ok || !l.ok) return { ok: false, error: '经卦位串无效: 上=' + upperBits + ' 下=' + lowerBits };
+  const r = toHexagram(u.num, l.num);
+  if (!r) return { ok: false, error: '未映射到 64 卦' };
+  return { ok: true, ...r, upper_bits: upperBits, lower_bits: lowerBits, upper_name: u.name, lower_name: l.name };
+}
+
+/**
+ * 一段 0/1 位串 (长度 1-6, 可带前导 0 缺省) → 64 卦。
+ * 2026-12-08 老板: 模型吐的位串不一定满 6 位 —— 剩 1 位补 00000, 剩 2 位补 0000,
+ *   … 前补 0 到 6 位再查卦。比 fromTrigramBits(两组各3位) 更宽松: 直接吃一条位串。
+ * @param {string} bits 0/1 串, 1-6 位 (超过 6 位取后 6 位, 不足前补 0)
+ * @returns 成功 {ok, binary, id, name, raw, padded}; 失败 {ok:false, error}
+ */
+function hexagramFromBits(bits) {
+  const raw = String(bits || '').replace(/[^01]/g, '');
+  if (raw.length < 1) return { ok: false, error: '无有效 0/1 位: ' + String(bits) };
+  // 取后 6 位 (超 6 截尾), 前补 0 到 6
+  const tail = raw.length > 6 ? raw.slice(-6) : raw;
+  const padded = tail.padStart(6, '0');
+  const gua = BY_BINARY[padded];
+  if (!gua) return { ok: false, error: '位串 ' + padded + ' 未映射到 64 卦' };
+  return { ok: true, binary: padded, raw, padded, id: gua.id, name: gua.name, symbol: gua.symbol, gua_ci: gua.gua_ci || '' };
+}
 // 8 纯卦 binary (下卦码‖上卦码, 纯卦上下相同)
 const PURE_GUA_BINARY = {
   1: '111' + '111', // 乾
@@ -156,6 +213,10 @@ function _movingName(n) {
 
 module.exports = {
   BAGUA_CODE,
+  bitsToNum,
+  trigramFromBits,
+  fromTrigramBits,
+  hexagramFromBits,
   toHexagram,
   castByTime,
   castByNumbers,
